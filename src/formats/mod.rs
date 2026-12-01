@@ -154,12 +154,7 @@ pub fn load(path: &Path, fmt: Format, pdf_reflow: bool) -> Result<Document, Stri
 /// Render one fixed page to RGBA at roughly `width` pixels wide.
 pub fn render_page(path: &Path, fmt: Format, page: usize, width: u32) -> Result<image::RgbaImage, String> {
     match fmt {
-        Format::Pdf => {
-            let png = pdf::render_png(path, page, width)?;
-            image::load_from_memory(&png)
-                .map(|i| i.to_rgba8())
-                .map_err(|e| e.to_string())
-        }
+        Format::Pdf => pdf::render_rgba(path, page, width),
         Format::Cbz => {
             let bytes = cbz::page_bytes(path, page)?;
             let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;

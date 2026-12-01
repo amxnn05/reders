@@ -43,6 +43,13 @@ pub struct LibraryUi {
     pub confirm_remove: Option<(String, f64)>,
     pub new_collection: Option<String>,
     pub rename_collection: Option<(u64, String, f64)>,
+    // phone layout
+    pub search_open: bool,
+    pub search_t0: f64,
+    pub add_open: bool,
+    pub sort_open: bool,
+    pub chip_menu: Option<u64>,
+    pub chip_menu_last: Option<u64>,
 }
 
 impl Default for LibraryUi {
@@ -57,11 +64,17 @@ impl Default for LibraryUi {
             confirm_remove: None,
             new_collection: None,
             rename_collection: None,
+            search_open: false,
+            search_t0: 0.0,
+            add_open: false,
+            sort_open: false,
+            chip_menu: None,
+            chip_menu_last: None,
         }
     }
 }
 
-enum Act {
+pub(crate) enum Act {
     Select(String),
     Open(String),
     ToggleFav(String),
@@ -73,7 +86,7 @@ enum Act {
     Remove(String),
 }
 
-fn filter_label(app: &App, f: &Filter) -> String {
+pub(crate) fn filter_label(app: &App, f: &Filter) -> String {
     match f {
         Filter::All => "All books".into(),
         Filter::Reading => "Currently reading".into(),
@@ -109,7 +122,7 @@ fn passes(app: &App, b: &Book, f: &Filter) -> bool {
     }
 }
 
-fn visible_books(app: &App) -> Vec<usize> {
+pub(crate) fn visible_books(app: &App) -> Vec<usize> {
     let mut v: Vec<usize> = app
         .lib
         .books
@@ -600,7 +613,7 @@ fn book_menu(ui: &mut Ui, b: &Book, collections: &[Collection], acts: &mut Vec<A
 }
 
 #[allow(clippy::too_many_arguments)]
-fn book_card(
+pub(crate) fn book_card(
     ui: &mut Ui,
     pal: &Palette,
     covers: &mut crate::covers::CoverCache,
@@ -674,6 +687,15 @@ fn book_card(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    if crate::platform::mobile() {
+        // Touch: tap reads, long-press shows details.
+        if resp.secondary_clicked() {
+            return Some(Act::Select(b.id.clone()));
+        } else if resp.clicked() {
+            return Some(Act::Open(b.id.clone()));
+        }
+        return None;
+    }
     if resp.double_clicked() {
         act = Some(Act::Open(b.id.clone()));
     } else if resp.clicked() {
@@ -687,7 +709,7 @@ fn book_card(
     act
 }
 
-fn book_row(
+pub(crate) fn book_row(
     ui: &mut Ui,
     pal: &Palette,
     covers: &mut crate::covers::CoverCache,
@@ -739,6 +761,15 @@ fn book_row(
             icons::paint(ui.painter(), Rect::from_center_size(pos2(cover.right() + 2.0, cover.top() + 2.0), vec2(12.0, 12.0)), Icon::HeartFilled, pal.text);
         }
     });
+    if crate::platform::mobile() {
+        // Touch: tap reads, long-press shows details.
+        if resp.secondary_clicked() {
+            return Some(Act::Select(b.id.clone()));
+        } else if resp.clicked() {
+            return Some(Act::Open(b.id.clone()));
+        }
+        return None;
+    }
     if resp.double_clicked() {
         act = Some(Act::Open(b.id.clone()));
     } else if resp.clicked() {
@@ -752,7 +783,7 @@ fn book_row(
     act
 }
 
-fn continue_card(ui: &mut Ui, pal: &Palette, covers: &mut crate::covers::CoverCache, b: &Book, w: f32, appear: f32) -> Option<Act> {
+pub(crate) fn continue_card(ui: &mut Ui, pal: &Palette, covers: &mut crate::covers::CoverCache, b: &Book, w: f32, appear: f32) -> Option<Act> {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 132.0), Sense::click());
     let id = resp.id;
     let hover = widgets::hover_t(ui, id, resp.hovered());
@@ -792,7 +823,7 @@ fn continue_card(ui: &mut Ui, pal: &Palette, covers: &mut crate::covers::CoverCa
     }
 }
 
-fn apply_acts(app: &mut App, ctx: &egui::Context, acts: Vec<Act>) {
+pub(crate) fn apply_acts(app: &mut App, ctx: &egui::Context, acts: Vec<Act>) {
     for a in acts {
         match a {
             Act::Select(id) => {
@@ -832,13 +863,13 @@ fn apply_acts(app: &mut App, ctx: &egui::Context, acts: Vec<Act>) {
                 }
             }
             Act::ShowInFolder(id) => {
-                if let Some(dir) = app.lib.book(&id).and_then(|b| b.path.parent().map(|p| p.to_path_buf())) {
-                    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                if let Some(b) = app.lib.book(&id) {
+                    crate::platform::reveal(&b.path);
                 }
             }
             Act::OpenExternal(id) => {
                 if let Some(b) = app.lib.book(&id) {
-                    let _ = std::process::Command::new("xdg-open").arg(&b.path).spawn();
+                    crate::platform::open_external(&b.path);
                 }
             }
             Act::Remove(id) => app.lui.confirm_remove = Some((id, app.now)),
@@ -899,148 +930,14 @@ pub fn detail_panel(app: &mut App, ctx: &egui::Context) {
                             app.lui.selected = None;
                         }
                     });
-                    ui.vertical_centered(|ui| {
-                        let (cr, _) = ui.allocate_exact_size(vec2(180.0, 270.0), Sense::hover());
-                        widgets::shadow(ui, &pal, cr, 1.0, 6);
-                        let tex = app.covers.get(ui.ctx(), &b.id, b.has_cover);
-                        widgets::paint_cover(ui, &pal, cr, tex, &b.title, &b.author, 6);
-                        ui.add_space(18.0);
-                        ui.label(RichText::new(&b.title).font(FontId::new(22.0, fam("serif"))).color(pal.text));
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(b.display_author()).size(14.0).color(pal.dim));
-                        ui.add_space(14.0);
-                        ui.horizontal(|ui| {
-                            let label = match (b.status, b.progress > 0.0) {
-                                (Status::Finished, _) => "Read again",
-                                (_, true) => "Continue reading",
-                                _ => "Start reading",
-                            };
-                            let bw = 250.0;
-                            ui.add_space((ui.available_width() - bw).max(0.0) / 2.0);
-                            if widgets::primary_button(ui, &pal, label).clicked() {
-                                acts.push(Act::Open(b.id.clone()));
-                            }
-                            let fav = widgets::icon_button_sized(ui, &pal, if b.favorite { Icon::HeartFilled } else { Icon::Heart }, if b.favorite { "Unfavorite" } else { "Favorite" }, false, 38.0);
-                            if fav.clicked() {
-                                acts.push(Act::ToggleFav(b.id.clone()));
-                            }
-                        });
-                    });
-                    ui.add_space(20.0);
-
-                    // progress
-                    let (pr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.0), Sense::hover());
-                    widgets::progress_line(ui, &pal, pr, b.progress, Id::new(("detail-prog", &b.id)));
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{:.0}% complete", b.progress * 100.0)).size(12.5).color(pal.dim));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(format!("{} read", util::fmt_duration(b.reading_secs))).size(12.5).color(pal.dim));
-                        });
-                    });
-                    ui.add_space(14.0);
-
-                    let mut st_idx = match b.status {
-                        Status::Unread => 0,
-                        Status::Reading => 1,
-                        Status::Finished => 2,
-                    };
-                    if widgets::segmented(ui, &pal, Id::new(("status", &b.id)), &mut st_idx, &["Unread", "Reading", "Finished"], ui.available_width()) {
-                        let s = [Status::Unread, Status::Reading, Status::Finished][st_idx];
-                        acts.push(Act::SetStatus(b.id.clone(), s));
-                    }
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Rating").color(pal.dim));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let mut r = b.rating;
-                            if widgets::stars(ui, &pal, &mut r, 16.0) {
-                                if let Some(bm) = app.lib.book_mut(&b.id) {
-                                    bm.rating = r;
-                                    app.dirty = true;
-                                }
-                            }
-                        });
-                    });
-                    ui.add_space(12.0);
-                    divider(ui, &pal);
-                    ui.add_space(12.0);
-
-                    let rows: Vec<(&str, String)> = vec![
-                        ("Format", b.format.label().to_string()),
-                        ("Size", util::fmt_size(b.file_size)),
-                        ("Added", util::fmt_date(b.added)),
-                        ("Last read", b.last_opened.map(util::fmt_relative).unwrap_or_else(|| "—".into())),
-                        ("Publisher", if b.publisher.is_empty() { "—".into() } else { b.publisher.clone() }),
-                        ("Year", if b.year.is_empty() { "—".into() } else { b.year.clone() }),
-                        ("Language", if b.language.is_empty() { "—".into() } else { b.language.clone() }),
-                        ("Sections", if b.total_sections == 0 { "—".into() } else { b.total_sections.to_string() }),
-                        ("Bookmarks", b.bookmarks.len().to_string()),
-                        ("Highlights", b.highlights.len().to_string()),
-                    ];
-                    egui::Grid::new(("meta", &b.id)).num_columns(2).spacing(vec2(16.0, 8.0)).show(ui, |ui| {
-                        for (k, v) in rows {
-                            ui.label(RichText::new(k).size(13.0).color(pal.faint));
-                            ui.label(RichText::new(v).size(13.0).color(pal.text));
-                            ui.end_row();
-                        }
-                    });
-                    if !b.path.exists() {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("File is missing from disk").size(12.5).color(pal.text).strong());
-                    }
-
-                    if !b.tags.is_empty() {
-                        ui.add_space(14.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for t in &b.tags {
-                                chip(ui, &pal, &format!("#{t}"));
-                            }
-                        });
-                    }
-                    if !app.lib.collections.is_empty() {
-                        ui.add_space(14.0);
-                        widgets::section_title(ui, &pal, "Collections");
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for c in &app.lib.collections {
-                                let on = c.books.contains(&b.id);
-                                if toggle_chip(ui, &pal, &c.name, on, Id::new(("cchip", c.id, &b.id))).clicked() {
-                                    acts.push(Act::ToggleCollection(b.id.clone(), c.id));
-                                }
-                            }
-                        });
-                    }
-                    if !b.description.trim().is_empty() {
-                        ui.add_space(16.0);
-                        divider(ui, &pal);
-                        ui.add_space(12.0);
-                        ui.label(RichText::new(util::truncate(&b.description, 1200)).font(FontId::new(14.0, fam("serif"))).color(pal.dim));
-                    }
-                    ui.add_space(16.0);
-                    divider(ui, &pal);
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if widgets::ghost_button(ui, &pal, Some(Icon::Edit), "Edit").clicked() {
-                            acts.push(Act::Edit(b.id.clone()));
-                        }
-                        if widgets::ghost_button(ui, &pal, Some(Icon::Folder), "Folder").clicked() {
-                            acts.push(Act::ShowInFolder(b.id.clone()));
-                        }
-                        if widgets::ghost_button(ui, &pal, Some(Icon::External), "Open").clicked() {
-                            acts.push(Act::OpenExternal(b.id.clone()));
-                        }
-                        if widgets::ghost_button(ui, &pal, Some(Icon::Trash), "Remove").clicked() {
-                            acts.push(Act::Remove(b.id.clone()));
-                        }
-                    });
+                    detail_body(app, ui, &b, &mut acts);
                 });
             });
         });
     apply_acts(app, ctx, acts);
 }
 
-fn divider(ui: &mut Ui, pal: &Palette) {
+pub(crate) fn divider(ui: &mut Ui, pal: &Palette) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, pal.border);
 }
@@ -1063,6 +960,176 @@ fn toggle_chip(ui: &mut Ui, pal: &Palette, text: &str, on: bool, id: Id) -> egui
     let tc = lerp_color(pal.text, pal.inverse, t);
     ui.painter().galley(r.center() - g.size() / 2.0, g, tc);
     resp
+}
+
+/// Everything in the book details view (desktop side panel and phone sheet).
+pub(crate) fn detail_body(app: &mut App, ui: &mut Ui, b: &Book, acts: &mut Vec<Act>) {
+    let pal = app.pal;
+    ui.vertical_centered(|ui| {
+        let (cr, _) = ui.allocate_exact_size(vec2(180.0, 270.0), Sense::hover());
+        widgets::shadow(ui, &pal, cr, 1.0, 6);
+        let tex = app.covers.get(ui.ctx(), &b.id, b.has_cover);
+        widgets::paint_cover(ui, &pal, cr, tex, &b.title, &b.author, 6);
+        ui.add_space(18.0);
+        ui.label(RichText::new(&b.title).font(FontId::new(22.0, fam("serif"))).color(pal.text));
+        ui.add_space(2.0);
+        ui.label(RichText::new(b.display_author()).size(14.0).color(pal.dim));
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            let label = match (b.status, b.progress > 0.0) {
+                (Status::Finished, _) => "Read again",
+                (_, true) => "Continue reading",
+                _ => "Start reading",
+            };
+            let bw = 250.0;
+            ui.add_space((ui.available_width() - bw).max(0.0) / 2.0);
+            if widgets::primary_button(ui, &pal, label).clicked() {
+                acts.push(Act::Open(b.id.clone()));
+            }
+            let fav = widgets::icon_button_sized(ui, &pal, if b.favorite { Icon::HeartFilled } else { Icon::Heart }, if b.favorite { "Unfavorite" } else { "Favorite" }, false, 38.0);
+            if fav.clicked() {
+                acts.push(Act::ToggleFav(b.id.clone()));
+            }
+        });
+    });
+    ui.add_space(20.0);
+
+    // progress
+    let (pr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.0), Sense::hover());
+    widgets::progress_line(ui, &pal, pr, b.progress, Id::new(("detail-prog", &b.id)));
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{:.0}% complete", b.progress * 100.0)).size(12.5).color(pal.dim));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(format!("{} read", util::fmt_duration(b.reading_secs))).size(12.5).color(pal.dim));
+        });
+    });
+    ui.add_space(14.0);
+
+    let mut st_idx = match b.status {
+        Status::Unread => 0,
+        Status::Reading => 1,
+        Status::Finished => 2,
+    };
+    if widgets::segmented(ui, &pal, Id::new(("status", &b.id)), &mut st_idx, &["Unread", "Reading", "Finished"], ui.available_width()) {
+        let s = [Status::Unread, Status::Reading, Status::Finished][st_idx];
+        acts.push(Act::SetStatus(b.id.clone(), s));
+    }
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Rating").color(pal.dim));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut r = b.rating;
+            if widgets::stars(ui, &pal, &mut r, 16.0) {
+                if let Some(bm) = app.lib.book_mut(&b.id) {
+                    bm.rating = r;
+                    app.dirty = true;
+                }
+            }
+        });
+    });
+    ui.add_space(12.0);
+    divider(ui, &pal);
+    ui.add_space(12.0);
+
+    let rows: Vec<(&str, String)> = vec![
+        ("Format", b.format.label().to_string()),
+        ("Size", util::fmt_size(b.file_size)),
+        ("Added", util::fmt_date(b.added)),
+        ("Last read", b.last_opened.map(util::fmt_relative).unwrap_or_else(|| "—".into())),
+        ("Publisher", if b.publisher.is_empty() { "—".into() } else { b.publisher.clone() }),
+        ("Year", if b.year.is_empty() { "—".into() } else { b.year.clone() }),
+        ("Language", if b.language.is_empty() { "—".into() } else { b.language.clone() }),
+        ("Sections", if b.total_sections == 0 { "—".into() } else { b.total_sections.to_string() }),
+        ("Bookmarks", b.bookmarks.len().to_string()),
+        ("Highlights", b.highlights.len().to_string()),
+    ];
+    egui::Grid::new(("meta", &b.id)).num_columns(2).spacing(vec2(16.0, 8.0)).show(ui, |ui| {
+        for (k, v) in rows {
+            ui.label(RichText::new(k).size(13.0).color(pal.faint));
+            ui.label(RichText::new(v).size(13.0).color(pal.text));
+            ui.end_row();
+        }
+    });
+    if !b.path.exists() {
+        ui.add_space(8.0);
+        ui.label(RichText::new("File is missing from disk").size(12.5).color(pal.text).strong());
+    }
+
+    if !b.tags.is_empty() {
+        ui.add_space(14.0);
+        ui.horizontal_wrapped(|ui| {
+            for t in &b.tags {
+                chip(ui, &pal, &format!("#{t}"));
+            }
+        });
+    }
+    if !app.lib.collections.is_empty() {
+        ui.add_space(14.0);
+        widgets::section_title(ui, &pal, "Collections");
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for c in &app.lib.collections {
+                let on = c.books.contains(&b.id);
+                if toggle_chip(ui, &pal, &c.name, on, Id::new(("cchip", c.id, &b.id))).clicked() {
+                    acts.push(Act::ToggleCollection(b.id.clone(), c.id));
+                }
+            }
+        });
+    }
+    if !b.description.trim().is_empty() {
+        ui.add_space(16.0);
+        divider(ui, &pal);
+        ui.add_space(12.0);
+        ui.label(RichText::new(util::truncate(&b.description, 1200)).font(FontId::new(14.0, fam("serif"))).color(pal.dim));
+    }
+    ui.add_space(16.0);
+    divider(ui, &pal);
+    ui.add_space(10.0);
+    ui.horizontal_wrapped(|ui| {
+        if widgets::ghost_button(ui, &pal, Some(Icon::Edit), "Edit").clicked() {
+            acts.push(Act::Edit(b.id.clone()));
+        }
+        if !cfg!(target_os = "android") {
+            if widgets::ghost_button(ui, &pal, Some(Icon::Folder), "Folder").clicked() {
+                acts.push(Act::ShowInFolder(b.id.clone()));
+            }
+            if widgets::ghost_button(ui, &pal, Some(Icon::External), "Open").clicked() {
+                acts.push(Act::OpenExternal(b.id.clone()));
+            }
+        }
+        if widgets::ghost_button(ui, &pal, Some(Icon::Trash), "Remove").clicked() {
+            acts.push(Act::Remove(b.id.clone()));
+        }
+    });
+}
+
+/// Phone layout: book details in a bottom sheet (long-press a book).
+pub fn detail_sheet(app: &mut App, ctx: &egui::Context) {
+    if let Some(s) = &app.lui.selected {
+        if app.lib.book(s).is_none() {
+            app.lui.selected = None;
+        } else {
+            app.lui.detail_last = Some(s.clone());
+        }
+    }
+    let open = app.lui.selected.is_some();
+    let Some(id) = app.lui.detail_last.clone() else { return };
+    let Some(b) = app.lib.books.iter().find(|b| b.id == id).cloned() else { return };
+    let mut acts = vec![];
+    let pal = app.pal;
+    let dismissed = crate::ui::sheet(ctx, "detail", &pal, open, |ui| {
+        detail_body(app, ui, &b, &mut acts);
+        ui.add_space(8.0);
+    });
+    if dismissed {
+        app.lui.selected = None;
+    }
+    // Reading, editing or removing closes the sheet first.
+    if acts.iter().any(|a| matches!(a, Act::Open(_) | Act::Edit(_) | Act::Remove(_))) {
+        app.lui.selected = None;
+    }
+    apply_acts(app, ctx, acts);
 }
 
 // ───────────────────────────── Dialogs ─────────────────────────────
@@ -1177,7 +1244,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
     if let Some((cid, mut name, opened)) = app.lui.rename_collection.take() {
         let mut done = false;
         let dismissed = crate::ui::modal(ctx, "rename", &pal, opened, now, 400.0, |ui| {
-            ui.label(RichText::new("Rename collection").font(FontId::new(20.0, fam("serif"))).color(pal.text));
+            ui.label(RichText::new(if cid == 0 { "New collection" } else { "Rename collection" }).font(FontId::new(20.0, fam("serif"))).color(pal.text));
             ui.add_space(10.0);
             let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 7)));
             if now - opened < 0.1 {
@@ -1188,12 +1255,18 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
             }
             ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::primary_button(ui, &pal, "Rename").clicked() {
+                if widgets::primary_button(ui, &pal, if cid == 0 { "Create" } else { "Rename" }).clicked() {
                     done = true;
                 }
             });
         });
-        if done && !name.trim().is_empty() {
+        if done && !name.trim().is_empty() && cid == 0 {
+            let id = app.lib.new_id();
+            app.lib.collections.push(Collection { id, name: name.trim().to_string(), books: vec![] });
+            app.lui.filter = Filter::Collection(id);
+            app.lui.appear_t0 = now;
+            app.dirty = true;
+        } else if done && !name.trim().is_empty() {
             if let Some(c) = app.lib.collections.iter_mut().find(|c| c.id == cid) {
                 c.name = name.trim().to_string();
                 app.dirty = true;

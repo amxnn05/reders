@@ -16,7 +16,7 @@ use crate::util::{self, ease_out_cubic, progress_since};
 use crate::widgets::{self, smooth};
 use crate::worker::{self, PageReq};
 
-const TOP_PAD: f32 = 88.0;
+const TOP_PAD_DESKTOP: f32 = 88.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Drawer {
@@ -81,6 +81,15 @@ pub struct ReaderState {
     pub progress: f32,
     last_pointer_move: f64,
     finished_marked: bool,
+    /// Space reserved above the text for the top bar (bigger on phones: status bar).
+    top_pad: f32,
+    safe_top: f32,
+    // phone layout
+    chrome_on: bool,
+    chrome_anchor: f32,
+    action: Option<usize>,
+    action_last: usize,
+    pinch: f32,
 }
 
 impl ReaderState {
@@ -136,6 +145,13 @@ impl ReaderState {
             progress: book.progress,
             last_pointer_move: now,
             finished_marked: book.status == Status::Finished,
+            top_pad: TOP_PAD_DESKTOP,
+            safe_top: 0.0,
+            chrome_on: true,
+            chrome_anchor: 0.0,
+            action: None,
+            action_last: 0,
+            pinch: 1.0,
             doc,
         }
     }
@@ -417,6 +433,7 @@ fn block_job(block: &Block, s: &Settings, pal: &Palette, has_italic: bool, highl
 }
 
 enum BlockAct {
+    Action(usize),
     Highlight(usize),
     Unhighlight(usize),
     Note(usize),
@@ -438,6 +455,19 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if app.reader.is_none() {
         return;
     }
+    let mobile = app.mobile;
+    if let Some(r) = app.reader.as_mut() {
+        if mobile {
+            // The status bar hides while reading; keep the layout from jumping.
+            r.safe_top = r.safe_top.max(crate::platform::safe_area(ctx).top as f32);
+            r.top_pad = r.safe_top + 66.0;
+        } else {
+            r.top_pad = TOP_PAD_DESKTOP;
+        }
+    }
+    if mobile {
+        pinch_zoom(app, ctx);
+    }
 
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(pal.bg))
@@ -453,8 +483,129 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     chrome(app, ctx);
     drawer(app, ctx);
     typography(app, ctx);
+    if mobile {
+        block_sheet(app, ctx);
+    }
     note_dialog(app, ctx);
     check_finished(app);
+}
+
+/// Android Back inside the reader: close the top-most layer. False = nothing open.
+pub fn back(app: &mut App) -> bool {
+    let Some(r) = app.reader.as_mut() else { return false };
+    if r.note_edit.is_some() {
+        r.note_edit = None;
+    } else if r.action.is_some() {
+        r.action = None;
+    } else if r.typo_open {
+        r.typo_open = false;
+    } else if r.drawer.is_some() {
+        r.drawer = None;
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Two-finger pinch: text size in books, zoom in PDFs / comics.
+fn pinch_zoom(app: &mut App, ctx: &egui::Context) {
+    let z = ctx.input(|i| if i.multi_touch().is_some() { i.zoom_delta() } else { 1.0 });
+    let Some(r) = app.reader.as_mut() else { return };
+    if (z - 1.0).abs() < 0.001 {
+        // commit the gesture to whole font sizes when fingers lift
+        r.pinch = 1.0;
+        return;
+    }
+    r.pinch *= z;
+    let s = &mut app.lib.settings;
+    if r.paged() {
+        s.page_zoom = (s.page_zoom * z).clamp(0.5, 4.0);
+    } else if r.pinch > 1.08 || r.pinch < 0.926 {
+        let step = if r.pinch > 1.0 { 1.0 } else { -1.0 };
+        s.font_size = (s.font_size + step).clamp(12.0, 40.0);
+        r.pinch = 1.0;
+    }
+    app.dirty = true;
+}
+
+/// A tap in the reader: left / right edges turn the page, the middle toggles the toolbars.
+fn tap(r: &mut ReaderState, x: f32, width: f32, now: f64) {
+    let page = (r.viewport_h - r.top_pad - 90.0).max(120.0);
+    if x < width * 0.28 {
+        if r.paged() {
+            r.prev_section(now);
+        } else if r.offset <= 1.0 && r.chapter > 0 {
+            r.prev_section(now);
+        } else {
+            r.scroll_by(-page, now);
+        }
+        r.chrome_on = false;
+    } else if x > width * 0.72 {
+        if r.paged() {
+            r.next_section(now);
+        } else if r.offset >= r.max_offset() - 2.0 && r.scroll_anim.is_none() {
+            r.next_section(now);
+        } else {
+            r.scroll_by(page, now);
+        }
+        r.chrome_on = false;
+    } else {
+        r.chrome_on = !r.chrome_on;
+        r.chrome_anchor = r.offset;
+    }
+}
+
+/// Long-press a paragraph (phone): highlight, note, bookmark, copy.
+fn block_sheet(app: &mut App, ctx: &egui::Context) {
+    let pal = app.pal;
+    let Some(r) = app.reader.as_mut() else { return };
+    if let Some(b) = r.action {
+        r.action_last = b;
+    }
+    let bi = r.action_last;
+    let open = r.action.is_some();
+    let ch = r.chapter;
+    let text = r.block_text(Position { chapter: ch, block: bi });
+    let book_id = r.book_id.clone();
+    let is_hl = app
+        .lib
+        .book(&book_id)
+        .map(|b| b.highlights.iter().any(|h| h.pos.chapter == ch && h.pos.block == bi))
+        .unwrap_or(false);
+    let mut pick: Option<BlockAct> = None;
+    let dismissed = crate::ui::sheet(ctx, "para", &pal, open, |ui| {
+        ui.horizontal(|ui| {
+            let (bar, _) = ui.allocate_exact_size(vec2(2.0, 46.0), Sense::hover());
+            ui.painter().rect_filled(bar, 0.0, pal.border_strong);
+            ui.add_space(8.0);
+            ui.label(RichText::new(util::truncate(&text, 140)).font(FontId::new(14.0, fam("serif"))).color(pal.dim));
+        });
+        ui.add_space(10.0);
+        if is_hl {
+            if crate::ui::sheet_row(ui, &pal, Icon::Highlight, "Remove highlight").clicked() {
+                pick = Some(BlockAct::Unhighlight(bi));
+            }
+        } else if crate::ui::sheet_row(ui, &pal, Icon::Highlight, "Highlight").clicked() {
+            pick = Some(BlockAct::Highlight(bi));
+        }
+        if crate::ui::sheet_row(ui, &pal, Icon::Note, if is_hl { "Edit note" } else { "Add a note" }).clicked() {
+            pick = Some(BlockAct::Note(bi));
+        }
+        if crate::ui::sheet_row(ui, &pal, Icon::Bookmark, "Bookmark here").clicked() {
+            pick = Some(BlockAct::Bookmark(bi));
+        }
+        if crate::ui::sheet_row(ui, &pal, Icon::Text, "Copy text").clicked() {
+            pick = Some(BlockAct::Copy(text.clone()));
+        }
+    });
+    if dismissed || pick.is_some() {
+        if let Some(r) = app.reader.as_mut() {
+            r.action = None;
+        }
+    }
+    if let Some(a) = pick {
+        apply_block_acts(app, ctx, vec![a]);
+    }
 }
 
 fn keyboard(app: &mut App, ctx: &egui::Context) {
@@ -490,7 +641,7 @@ fn keyboard(app: &mut App, ctx: &egui::Context) {
         )
     });
     let (right, left, down, up, pgdn, pgup, home, end, esc, bm, toc, find, notes, zin, zout, full, theme) = keys;
-    let vh = r.viewport_h - TOP_PAD;
+    let vh = r.viewport_h - r.top_pad;
     if right {
         r.next_section(now);
     }
@@ -656,9 +807,18 @@ fn text_view(app: &mut App, ui: &mut Ui) {
     };
     let tx = app.tx.clone();
     let gray = app.lib.settings.grayscale_covers;
+    let mobile = app.mobile;
     let ctx = ui.ctx().clone();
     let Some(r) = app.reader.as_mut() else { return };
     let book = app.lib.books.iter().find(|b| b.id == r.book_id).cloned().unwrap_or_default();
+    // Taps that land between paragraphs (phone): page turns / toolbar toggle.
+    let mut tapped: Option<f32> = None;
+    if mobile {
+        let bg = ui.interact(ui.max_rect(), Id::new("reader-tap"), Sense::click());
+        if bg.clicked() {
+            tapped = bg.interact_pointer_pos().map(|p| p.x);
+        }
+    }
     let chapter_idx = r.chapter;
     let highlights: HashMap<usize, &Highlight> = book
         .highlights
@@ -687,7 +847,8 @@ fn text_view(app: &mut App, ui: &mut Ui) {
     }
 
     let avail_w = ui.available_width();
-    let col_w = s.column_width.min(avail_w - 64.0).max(240.0);
+    let margin = if mobile { if avail_w > 600.0 { 48.0 } else { 44.0 } } else { 64.0 };
+    let col_w = s.column_width.min(avail_w - margin).max(240.0f32.min(avail_w - 24.0));
     let pad = ((avail_w - col_w) / 2.0).max(0.0);
     let mut top_block = None;
     let mut last_visible = 0;
@@ -700,7 +861,7 @@ fn text_view(app: &mut App, ui: &mut Ui) {
 
     let out = sa.show(ui, |ui| {
         ui.multiply_opacity(t);
-        ui.add_space(TOP_PAD + (1.0 - t) * 24.0);
+        ui.add_space(r.top_pad + (1.0 - t) * 24.0);
         let clip = ui.clip_rect();
         let threshold = clip.top() + 70.0;
         ui.horizontal(|ui| {
@@ -723,7 +884,10 @@ fn text_view(app: &mut App, ui: &mut Ui) {
                     let mut resp_opt: Option<egui::Response> = None;
                     match &block.kind {
                         BlockKind::Rule => {
-                            let (rect, _) = ui.allocate_exact_size(vec2(col_w, s.font_size * 2.0), Sense::hover());
+                            let (rect, rr) = ui.allocate_exact_size(vec2(col_w, s.font_size * 2.0), if mobile { Sense::click() } else { Sense::hover() });
+                            if rr.clicked() {
+                                tapped = rr.interact_pointer_pos().map(|p| p.x);
+                            }
                             for k in -1..=1 {
                                 ui.painter().circle_filled(rect.center() + vec2(k as f32 * 14.0, 0.0), 1.6, pal.dim);
                             }
@@ -735,7 +899,10 @@ fn text_view(app: &mut App, ui: &mut Ui) {
                                 let ppp = ctx.pixels_per_point();
                                 let w = (sz.x / ppp * 1.4).min(col_w);
                                 let h = w * sz.y / sz.x.max(1.0);
-                                let (rect, _) = ui.allocate_exact_size(vec2(col_w, h), Sense::hover());
+                                let (rect, rr) = ui.allocate_exact_size(vec2(col_w, h), if mobile { Sense::click() } else { Sense::hover() });
+                                if rr.clicked() {
+                                    tapped = rr.interact_pointer_pos().map(|p| p.x);
+                                }
                                 let ir = Rect::from_center_size(rect.center(), vec2(w, h));
                                 let a = progress_since(now, *at, 0.4);
                                 if a < 1.0 {
@@ -770,7 +937,11 @@ fn text_view(app: &mut App, ui: &mut Ui) {
                             let resp = ui
                                 .horizontal(|ui| {
                                     ui.add_space(indent);
-                                    ui.add(Label::new(job).selectable(true).wrap())
+                                    if mobile {
+                                        ui.add(Label::new(job).selectable(false).sense(Sense::click()).wrap())
+                                    } else {
+                                        ui.add(Label::new(job).selectable(true).wrap())
+                                    }
                                 })
                                 .inner;
                             let rect = resp.rect;
@@ -788,7 +959,8 @@ fn text_view(app: &mut App, ui: &mut Ui) {
                             }
                             if let Some(h) = hl {
                                 if !h.note.is_empty() {
-                                    let ir = Rect::from_center_size(pos2(rect.left() - indent - 26.0, rect.top() + s.font_size * 0.7), vec2(16.0, 16.0));
+                                    let (dx, sz) = if mobile { (13.0, 12.0) } else { (26.0, 16.0) };
+                                    let ir = Rect::from_center_size(pos2(rect.left() - indent - dx, rect.top() + s.font_size * 0.7), vec2(sz, sz));
                                     let nr = ui.interact(ir.expand(4.0), Id::new(("note-mark", chapter_idx, bi)), Sense::click());
                                     icons::paint(ui.painter(), ir, Icon::Note, if nr.hovered() { pal.text } else { pal.dim });
                                     let note = h.note.clone();
@@ -806,7 +978,11 @@ fn text_view(app: &mut App, ui: &mut Ui) {
                         }
                     }
                     if bookmarks.contains(&bi) {
-                        let ir = Rect::from_min_size(pos2(ui.max_rect().right() + 18.0, resp_rect.top() + 2.0), vec2(16.0, 18.0));
+                        let ir = if mobile {
+                            Rect::from_min_size(pos2(ui.max_rect().right() + 6.0, resp_rect.top() + 2.0), vec2(11.0, 13.0))
+                        } else {
+                            Rect::from_min_size(pos2(ui.max_rect().right() + 18.0, resp_rect.top() + 2.0), vec2(16.0, 18.0))
+                        };
                         icons::paint(ui.painter(), ir, Icon::BookmarkFilled, pal.text);
                     }
                     // flash animation for search jumps
@@ -826,7 +1002,7 @@ fn text_view(app: &mut App, ui: &mut Ui) {
                         }
                     }
                     if r.pending_jump == Some(bi) {
-                        ui.scroll_to_rect(Rect::from_min_size(resp_rect.min - vec2(0.0, TOP_PAD), resp_rect.size()), Some(Align::TOP));
+                        ui.scroll_to_rect(Rect::from_min_size(resp_rect.min - vec2(0.0, r.top_pad), resp_rect.size()), Some(Align::TOP));
                         r.pending_jump = None;
                     }
                     if top_block.is_none() && resp_rect.bottom() > threshold {
@@ -835,7 +1011,14 @@ fn text_view(app: &mut App, ui: &mut Ui) {
                     if resp_rect.top() < clip.bottom() - 40.0 {
                         last_visible = bi;
                     }
-                    if let Some(resp) = resp_opt {
+                    if let (true, Some(resp)) = (mobile, &resp_opt) {
+                        if resp.secondary_clicked() {
+                            acts.push(BlockAct::Action(bi));
+                        } else if resp.clicked() {
+                            tapped = resp.interact_pointer_pos().map(|p| p.x);
+                        }
+                    }
+                    if let (false, Some(resp)) = (mobile, resp_opt) {
                         let plain = block.plain();
                         let is_hl = highlights.contains_key(&bi);
                         resp.context_menu(|ui| {
@@ -887,7 +1070,11 @@ fn text_view(app: &mut App, ui: &mut Ui) {
                             go_next = true;
                         }
                         ui.add_space(4.0);
-                        ui.label(RichText::new("→  or press Space at the end of a chapter").size(11.5).color(pal.faint));
+                        ui.label(
+                            RichText::new(if mobile { "or tap the right edge at the end of a chapter" } else { "→  or press Space at the end of a chapter" })
+                                .size(11.5)
+                                .color(pal.faint),
+                        );
                     } else {
                         ui.label(RichText::new("The End").font(FontId::new(s.font_size * 1.4, fam("serif"))).color(pal.text));
                         ui.add_space(8.0);
@@ -934,6 +1121,17 @@ fn text_view(app: &mut App, ui: &mut Ui) {
     if go_prev {
         r.prev_section(now);
     }
+    if let Some(x) = tapped {
+        let w = ui.max_rect().width();
+        tap(r, x - ui.max_rect().left(), w, now);
+    }
+    // Reading on (scrolling) tucks the phone toolbars away.
+    if mobile && r.chrome_on && (r.offset - r.chrome_anchor).abs() > 48.0 {
+        r.chrome_on = false;
+    }
+    if !r.chrome_on {
+        r.chrome_anchor = r.offset;
+    }
     if out.state.offset.y > 0.0 || go_next || go_prev {
         app.dirty = true;
     }
@@ -955,6 +1153,7 @@ fn apply_block_acts(app: &mut App, ctx: &egui::Context, acts: Vec<BlockAct>) {
         let ch = r.chapter;
         let id = r.book_id.clone();
         match a {
+            BlockAct::Action(bi) => r.action = Some(bi),
             BlockAct::Copy(t) => {
                 ctx.copy_text(t);
                 app.toast("Copied");
@@ -1013,26 +1212,35 @@ fn pages_view(app: &mut App, ui: &mut Ui) {
     let zoom = app.lib.settings.page_zoom;
     let invert = pal.dark > 0.5 && app.lib.settings.invert_pages_dark && app.reader.as_ref().map(|r| r.format == Format::Pdf).unwrap_or(false);
     let ctx = ui.ctx().clone();
+    let mobile = app.mobile;
     let Some(r) = app.reader.as_mut() else { return };
     let Content::Pages { count, aspect } = r.doc.content else { return };
+    let mut tapped: Option<f32> = None;
+    if mobile {
+        let bg = ui.interact(ui.max_rect(), Id::new("pages-tap"), Sense::click());
+        if bg.clicked() {
+            tapped = bg.interact_pointer_pos().map(|p| p.x - ui.max_rect().left());
+        }
+    }
     if r.pages_inverted != invert {
         r.pages_inverted = invert;
         r.pages.clear();
         r.page_req.clear();
     }
     let avail = ui.available_size();
-    let base_w = ((avail.x - 96.0).min(920.0) * zoom).max(200.0);
+    let side = if mobile { 12.0 } else { 96.0 };
+    let base_w = ((avail.x - side).min(920.0) * zoom).max(160.0);
     let page_h = base_w * aspect;
-    let gap = 22.0;
+    let gap = if mobile { 12.0 } else { 22.0 };
     let slot = page_h + gap;
-    let total_h = TOP_PAD + count as f32 * slot + 120.0;
-    let content_w = avail.x.max(base_w + 96.0);
+    let total_h = r.top_pad + count as f32 * slot + 120.0;
+    let content_w = avail.x.max(base_w + side);
     let ppp = ctx.pixels_per_point();
     let bucket = ((((base_w * ppp) / 256.0).ceil() * 256.0) as u32).clamp(512, 3584);
 
     let mut sa = egui::ScrollArea::both().id_salt(("pages", &r.book_id)).auto_shrink([false, false]);
     if let Some((p, animate)) = r.page_jump.take() {
-        let target = TOP_PAD - 16.0 + p as f32 * slot;
+        let target = r.top_pad - 16.0 + p as f32 * slot;
         if animate && (target - r.offset).abs() < slot * 6.0 {
             r.scroll_anim = Some((r.anim_offset(now).unwrap_or(r.offset), target, now));
         } else {
@@ -1053,16 +1261,16 @@ fn pages_view(app: &mut App, ui: &mut Ui) {
     let out = sa.show_viewport(ui, |ui, vp| {
         let origin = ui.min_rect().min;
         ui.set_min_size(vec2(content_w, total_h));
-        let first = (((vp.min.y - TOP_PAD) / slot).floor().max(0.0)) as usize;
-        let last = ((((vp.max.y - TOP_PAD) / slot).ceil()) as usize).min(count.saturating_sub(1));
+        let first = (((vp.min.y - r.top_pad) / slot).floor().max(0.0)) as usize;
+        let last = ((((vp.max.y - r.top_pad) / slot).ceil()) as usize).min(count.saturating_sub(1));
         let mid = vp.center().y;
-        r.current_page = (((mid - TOP_PAD) / slot).floor().max(0.0) as usize).min(count.saturating_sub(1));
+        r.current_page = (((mid - r.top_pad) / slot).floor().max(0.0) as usize).min(count.saturating_sub(1));
         for i in first..=last.max(first) {
             if i >= count {
                 break;
             }
             let rect = Rect::from_min_size(
-                origin + vec2((content_w - base_w) / 2.0, TOP_PAD + i as f32 * slot),
+                origin + vec2((content_w - base_w) / 2.0, r.top_pad + i as f32 * slot),
                 vec2(base_w, page_h),
             );
             widgets::shadow(ui, &pal, rect, 0.35, 2);
@@ -1101,6 +1309,15 @@ fn pages_view(app: &mut App, ui: &mut Ui) {
     r.content_h = out.content_size.y;
     r.progress = if count <= 1 { 1.0 } else { (r.current_page as f32 / (count - 1) as f32).clamp(0.0, 1.0) };
     r.chapter = r.current_page;
+    if let Some(x) = tapped {
+        tap(r, x, avail.x, now);
+    }
+    if mobile && r.chrome_on && (r.offset - r.chrome_anchor).abs() > 48.0 {
+        r.chrome_on = false;
+    }
+    if !r.chrome_on {
+        r.chrome_anchor = r.offset;
+    }
     if out.state.offset.y > 0.0 {
         app.dirty = true;
     }
@@ -1127,6 +1344,10 @@ fn pages_view(app: &mut App, ui: &mut Ui) {
 // ───────────────────────────── Chrome (top & bottom bars) ─────────────────────────────
 
 fn chrome(app: &mut App, ctx: &egui::Context) {
+    if app.mobile {
+        chrome_mobile(app, ctx);
+        return;
+    }
     let pal = app.pal;
     let now = app.now;
     let screen = ctx.screen_rect();
@@ -1321,20 +1542,7 @@ fn chrome(app: &mut App, ctx: &egui::Context) {
         r.page_jump = Some((p, true));
     }
     if let Some(f) = seek {
-        if r.paged() {
-            let count = r.doc.sections();
-            r.page_jump = Some((((count as f32 - 1.0) * f).round() as usize, true));
-        } else {
-            let target = (f * r.total_chars as f32) as usize;
-            let ch = r.chars_before.iter().rposition(|&c| c <= target).unwrap_or(0);
-            let within = (target - r.chars_before[ch]) as f32 / r.chapters()[ch].chars.max(1) as f32;
-            let blocks = r.chapters()[ch].blocks.len();
-            let block = ((blocks as f32 * within) as usize).min(blocks.saturating_sub(1));
-            r.go_to(Position { chapter: ch, block }, false, now);
-            if block > 0 {
-                r.pending_jump = Some(block);
-            }
-        }
+        seek_to(r, f, now);
     }
     for a in acts {
         let r = app.reader.as_mut().unwrap();
@@ -1366,6 +1574,190 @@ fn chrome(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// Phone toolbars: tap the middle of the page to show / hide them. While hidden
+/// the status bar is hidden too, for an immersive page.
+fn chrome_mobile(app: &mut App, ctx: &egui::Context) {
+    let pal = app.pal;
+    let now = app.now;
+    let screen = ctx.screen_rect();
+    let safe = crate::platform::safe_area(ctx);
+    let bookmarked = is_bookmarked(app);
+    let Some(r) = app.reader.as_ref() else { return };
+    let visible = r.chrome_on || r.drawer.is_some() || r.typo_open || r.action.is_some() || now - r.opened < 2.5 || r.offset < 20.0;
+    let t = smooth(ctx, Id::new("chrome"), if visible { 1.0 } else { 0.0 }, 0.3);
+    if now - r.opened < 2.6 {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    crate::platform::set_immersive(!visible);
+    let paged = r.paged();
+    let sections = r.doc.sections();
+    let section_idx = if paged { r.current_page } else { r.chapter };
+    let chapter_title = r.chapter_title(section_idx);
+    let title = r.title.clone();
+    let progress = r.progress;
+    let typo_open = r.typo_open;
+    let drawer = r.drawer;
+    let safe_top = r.safe_top;
+    let top_h = safe_top + 56.0;
+    let mut acts: Vec<&str> = vec![];
+
+    if t > 0.01 {
+        egui::Area::new(Id::new("reader-top"))
+            .order(egui::Order::Middle)
+            .fixed_pos(pos2(0.0, -(1.0 - t) * top_h))
+            .interactable(t > 0.5)
+            .show(ctx, |ui| {
+                let bar = Rect::from_min_size(screen.min, vec2(screen.width(), top_h));
+                ui.painter().rect_filled(bar, 0.0, pal.bg);
+                ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0_f32, alpha(pal.border, t)));
+                let row = Rect::from_min_max(pos2(bar.left() + 6.0, bar.top() + safe_top + 6.0), pos2(bar.right() - 6.0, bar.bottom() - 6.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if widgets::icon_button_sized(ui, &pal, Icon::Back, "Library", false, 44.0).clicked() {
+                            acts.push("back");
+                        }
+                        let icons_w = 4.0 * 44.0;
+                        let tw = (ui.available_width() - icons_w - 4.0).max(40.0);
+                        ui.allocate_ui_with_layout(vec2(tw, 44.0), Layout::top_down(Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.add_space(3.0);
+                            let max_c = (tw / 7.6) as usize;
+                            ui.label(RichText::new(util::truncate(&title, max_c)).font(FontId::new(14.0, fam("ui-bold"))).color(pal.text));
+                            ui.label(RichText::new(util::truncate(&chapter_title, max_c + 4)).size(12.0).color(pal.dim));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            if widgets::icon_button_sized(ui, &pal, Icon::Text, "Display", typo_open, 44.0).clicked() {
+                                acts.push("typo");
+                            }
+                            if widgets::icon_button_sized(ui, &pal, if bookmarked { Icon::BookmarkFilled } else { Icon::Bookmark }, "Bookmark", false, 44.0).clicked() {
+                                acts.push("bookmark");
+                            }
+                            if widgets::icon_button_sized(ui, &pal, Icon::Search, "Search", drawer == Some(Drawer::Search), 44.0).clicked() {
+                                acts.push("search");
+                            }
+                            if widgets::icon_button_sized(ui, &pal, Icon::Toc, "Contents", drawer == Some(Drawer::Contents), 44.0).clicked() {
+                                acts.push("toc");
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
+    // Bottom: a thin progress line always; the full bar (scrubber + chapter nav) with the chrome.
+    let bar_h = 64.0 + safe.bottom as f32;
+    let mut seek: Option<f32> = None;
+    let mut prev = false;
+    let mut next = false;
+    egui::Area::new(Id::new("reader-bottom"))
+        .order(egui::Order::Middle)
+        .fixed_pos(pos2(0.0, screen.bottom() - bar_h))
+        .interactable(t > 0.5)
+        .show(ctx, |ui| {
+            let slide = (1.0 - t) * bar_h;
+            let bar = Rect::from_min_size(pos2(0.0, screen.bottom() - bar_h + slide), vec2(screen.width(), bar_h));
+            let pf = smooth(ctx, Id::new("reader-prog"), progress, 0.4);
+            if t < 0.99 {
+                // resting progress hairline at the very bottom
+                let a = 1.0 - t;
+                let lr = Rect::from_min_size(pos2(0.0, screen.bottom() - 2.0), vec2(screen.width(), 2.0));
+                ui.painter().rect_filled(lr, 0.0, alpha(pal.border, a));
+                ui.painter().rect_filled(Rect::from_min_size(lr.min, vec2(lr.width() * pf, 2.0)), 0.0, alpha(pal.dim, a));
+            }
+            if t <= 0.01 {
+                return;
+            }
+            ui.painter().rect_filled(bar, 0.0, pal.bg);
+            ui.painter().line_segment([bar.left_top(), bar.right_top()], Stroke::new(1.0_f32, alpha(pal.border, t)));
+            // Scrubber
+            let track = Rect::from_min_max(pos2(bar.left() + 64.0, bar.top() + 30.0), pos2(bar.right() - 64.0, bar.top() + 34.0));
+            let hit = ui.interact(track.expand2(vec2(10.0, 18.0)), Id::new("m-seek"), Sense::click_and_drag());
+            let scrub = hit.interact_pointer_pos().filter(|_| hit.dragged() || hit.is_pointer_button_down_on()).map(|p| ((p.x - track.left()) / track.width()).clamp(0.0, 1.0));
+            let shown = scrub.unwrap_or(pf);
+            let k = smooth(ctx, Id::new("m-seek-active"), if scrub.is_some() { 1.0 } else { 0.0 }, 0.15);
+            let th = 3.0 + k * 2.0;
+            let tr = Rect::from_center_size(track.center(), vec2(track.width(), th));
+            ui.painter().rect_filled(tr, CornerRadius::same(3), pal.border);
+            ui.painter().rect_filled(Rect::from_min_size(tr.min, vec2(tr.width() * shown, th)), CornerRadius::same(3), pal.text);
+            let knob = pos2(tr.left() + tr.width() * shown, tr.center().y);
+            ui.painter().circle_filled(knob, 6.0 + k * 3.0, pal.text);
+            if let Some(f) = scrub {
+                ui.painter().text(knob - vec2(0.0, 18.0), Align2::CENTER_BOTTOM, format!("{:.0}%", f * 100.0), FontId::new(12.5, fam("ui-bold")), pal.text);
+            }
+            if hit.drag_stopped() || hit.clicked() {
+                seek = scrub.or_else(|| hit.interact_pointer_pos().map(|p| ((p.x - track.left()) / track.width()).clamp(0.0, 1.0)));
+            }
+            let cy = tr.center().y;
+            let lb = Rect::from_center_size(pos2(bar.left() + 32.0, cy), vec2(44.0, 44.0));
+            let rb = Rect::from_center_size(pos2(bar.right() - 32.0, cy), vec2(44.0, 44.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(lb), |ui| {
+                if widgets::icon_button_sized(ui, &pal, Icon::ChevronLeft, "Previous", false, 44.0).clicked() {
+                    prev = true;
+                }
+            });
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rb), |ui| {
+                if widgets::icon_button_sized(ui, &pal, Icon::ChevronRight, "Next", false, 44.0).clicked() {
+                    next = true;
+                }
+            });
+            let label = if paged { format!("Page {} of {}", section_idx + 1, sections) } else { format!("Chapter {} of {}", section_idx + 1, sections) };
+            ui.painter().text(pos2(track.left(), bar.top() + 12.0), Align2::LEFT_CENTER, label, FontId::proportional(12.0), pal.dim);
+            ui.painter().text(pos2(track.right(), bar.top() + 12.0), Align2::RIGHT_CENTER, format!("{:.0}%", progress * 100.0), FontId::proportional(12.0), pal.dim);
+        });
+
+    let r = app.reader.as_mut().unwrap();
+    if prev {
+        r.prev_section(now);
+    }
+    if next {
+        r.next_section(now);
+    }
+    if let Some(f) = seek {
+        seek_to(r, f, now);
+    }
+    for a in acts {
+        let r = app.reader.as_mut().unwrap();
+        match a {
+            "back" => {
+                app.close_reader();
+                return;
+            }
+            "typo" => r.typo_open = !r.typo_open,
+            "bookmark" => toggle_bookmark(app),
+            d => {
+                let want = if d == "search" { Drawer::Search } else { Drawer::Contents };
+                if r.drawer == Some(want) {
+                    r.drawer = None;
+                } else {
+                    r.drawer = Some(want);
+                    r.drawer_last = want;
+                    r.drawer_t0 = now;
+                }
+            }
+        }
+    }
+}
+
+/// Jump to a fraction (0..1) of the whole book.
+fn seek_to(r: &mut ReaderState, f: f32, now: f64) {
+    if r.paged() {
+        let count = r.doc.sections();
+        r.page_jump = Some((((count as f32 - 1.0) * f).round() as usize, true));
+    } else {
+        let target = (f * r.total_chars as f32) as usize;
+        let ch = r.chars_before.iter().rposition(|&c| c <= target).unwrap_or(0);
+        let within = (target - r.chars_before[ch]) as f32 / r.chapters()[ch].chars.max(1) as f32;
+        let blocks = r.chapters()[ch].blocks.len();
+        let block = ((blocks as f32 * within) as usize).min(blocks.saturating_sub(1));
+        r.go_to(Position { chapter: ch, block }, false, now);
+        if block > 0 {
+            r.pending_jump = Some(block);
+        }
+    }
+}
+
 // ───────────────────────────── Drawer (contents, bookmarks, notes, search) ─────────────────────────────
 
 fn drawer(app: &mut App, ctx: &egui::Context) {
@@ -1379,7 +1771,9 @@ fn drawer(app: &mut App, ctx: &egui::Context) {
     }
     let tab = r.drawer.unwrap_or(r.drawer_last);
     let screen = ctx.screen_rect();
-    let w = 380.0f32.min(screen.width() - 40.0);
+    let mobile = app.mobile;
+    let safe = crate::platform::safe_area(ctx);
+    let w = if mobile { (screen.width() - 44.0).min(420.0) } else { 380.0f32.min(screen.width() - 40.0) };
     let mut close = false;
     let mut jump: Option<(Position, bool)> = None;
     let mut new_tab: Option<Drawer> = None;
@@ -1404,7 +1798,11 @@ fn drawer(app: &mut App, ctx: &egui::Context) {
             ui.painter().rect_filled(panel, 0.0, pal.surface);
             ui.painter().line_segment([panel.right_top(), panel.right_bottom()], Stroke::new(1.0_f32, pal.border));
             ui.interact(panel, Id::new("drawer-panel"), Sense::click());
-            let inner = panel.shrink2(vec2(20.0, 18.0));
+            let inner = if mobile {
+                Rect::from_min_max(panel.min + vec2(18.0, safe.top as f32 + 14.0), panel.max - vec2(18.0, safe.bottom as f32 + 10.0))
+            } else {
+                panel.shrink2(vec2(20.0, 18.0))
+            };
             ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                 let r = app.reader.as_mut().unwrap();
                 ui.horizontal(|ui| {
@@ -1418,7 +1816,7 @@ fn drawer(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(10.0);
                 let tabs = [Drawer::Contents, Drawer::Bookmarks, Drawer::Notes, Drawer::Search];
                 let mut idx = tabs.iter().position(|d| *d == tab).unwrap_or(0);
-                if widgets::segmented(ui, &pal, Id::new("drawer-tabs"), &mut idx, &["Contents", "Bookmarks", "Notes", "Search"], inner.width()) {
+                if widgets::segmented(ui, &pal, Id::new("drawer-tabs"), &mut idx, if mobile { &["Contents", "Marks", "Notes", "Search"] } else { &["Contents", "Bookmarks", "Notes", "Search"] }, inner.width()) {
                     new_tab = Some(tabs[idx]);
                 }
                 ui.add_space(12.0);
@@ -1463,7 +1861,7 @@ fn drawer(app: &mut App, ctx: &egui::Context) {
                         }
                         ui.add_space(10.0);
                         if book.bookmarks.is_empty() {
-                            empty_hint(ui, &pal, "No bookmarks yet", "Press B while reading to drop one.");
+                            empty_hint(ui, &pal, "No bookmarks yet", if mobile { "Tap the bookmark icon while reading." } else { "Press B while reading to drop one." });
                         }
                         egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("bms").show(ui, |ui| {
                             for bm in &book.bookmarks {
@@ -1488,7 +1886,7 @@ fn drawer(app: &mut App, ctx: &egui::Context) {
                         });
                         ui.add_space(8.0);
                         if book.highlights.is_empty() {
-                            empty_hint(ui, &pal, "No highlights yet", if r.paged() { "Highlights are available in text books and PDF text mode." } else { "Right-click any paragraph to highlight it or add a note." });
+                            empty_hint(ui, &pal, "No highlights yet", if r.paged() { "Highlights are available in text books and PDF text mode." } else if mobile { "Press and hold a paragraph to highlight it or add a note." } else { "Right-click any paragraph to highlight it or add a note." });
                         }
                         egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("hls").show(ui, |ui| {
                             for h in &book.highlights {
@@ -1634,7 +2032,8 @@ fn list_item(ui: &mut Ui, pal: &Palette, id: Id, title: &str, body: &str, foot: 
         ui.painter().galley(rect.left_top() + vec2(12.0, 34.0 + body_g.size().y), g, pal.dim);
     }
     ui.allocate_rect(rect, Sense::hover());
-    // hover actions
+    // hover actions (always visible on touch screens, which have no hover)
+    let t = if crate::platform::mobile() { 1.0 } else { t };
     if t > 0.02 {
         let dr = Rect::from_center_size(pos2(rect.right() - 20.0, rect.top() + 18.0), vec2(22.0, 22.0));
         let d = ui.interact(dr, id.with("del"), Sense::click());
@@ -1692,7 +2091,7 @@ fn typography(app: &mut App, ctx: &egui::Context) {
     let Some(r) = app.reader.as_ref() else { return };
     let open = r.typo_open;
     let t = smooth(ctx, Id::new("typo"), if open { 1.0 } else { 0.0 }, 0.25);
-    if t < 0.005 {
+    if t < 0.005 && !app.mobile {
         return;
     }
     let paged = r.paged();
@@ -1702,6 +2101,127 @@ fn typography(app: &mut App, ctx: &egui::Context) {
     let mut reload = false;
     let mut close = false;
     let fonts = app.fonts.clone();
+    let mobile = app.mobile;
+    let inner_w = if mobile { screen.width() - 40.0 } else { w - 36.0 };
+    let mut body = |ui: &mut Ui| {
+            let s = &mut app.lib.settings;
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Display").font(FontId::new(16.0, fam("ui-bold"))));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::icon_button_sized(ui, &pal, Icon::Close, "", false, 24.0).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            let mut th = match s.theme {
+                ThemePref::Light => 0,
+                ThemePref::Dark => 1,
+                ThemePref::System => 2,
+            };
+            if widgets::segmented(ui, &pal, Id::new("typo-theme"), &mut th, &["Light", "Dark", "Auto"], inner_w) {
+                s.theme = [ThemePref::Light, ThemePref::Dark, ThemePref::System][th];
+                changed = true;
+            }
+            ui.add_space(10.0);
+            if paged {
+                ui.label(RichText::new("Zoom").size(12.5).color(pal.dim));
+                ui.horizontal(|ui| {
+                    if widgets::icon_button_sized(ui, &pal, Icon::Minus, "Zoom out", false, 28.0).clicked() {
+                        s.page_zoom = (s.page_zoom - 0.1).max(0.4);
+                        changed = true;
+                    }
+                    ui.label(RichText::new(format!("{:.0}%", s.page_zoom * 100.0)).size(13.0));
+                    if widgets::icon_button_sized(ui, &pal, Icon::Plus, "Zoom in", false, 28.0).clicked() {
+                        s.page_zoom = (s.page_zoom + 0.1).min(3.0);
+                        changed = true;
+                    }
+                    if widgets::text_button(ui, &pal, "Fit width", 12.5, pal.dim).clicked() {
+                        s.page_zoom = 1.0;
+                        changed = true;
+                    }
+                });
+                if is_pdf {
+                    ui.add_space(8.0);
+                    widgets::setting_row(ui, &pal, "Invert pages in dark mode", "", |ui| {
+                        if widgets::switch(ui, &pal, &mut s.invert_pages_dark).changed() {
+                            changed = true;
+                        }
+                    });
+                }
+            } else {
+                let mut f = if s.reader_font == ReaderFont::Serif { 0 } else { 1 };
+                let labels = [format!("Serif · {}", util::truncate(&fonts.serif, 12)), format!("Sans · {}", util::truncate(&fonts.sans, 12))];
+                if widgets::segmented(ui, &pal, Id::new("typo-font"), &mut f, &[labels[0].as_str(), labels[1].as_str()], inner_w) {
+                    s.reader_font = if f == 0 { ReaderFont::Serif } else { ReaderFont::Sans };
+                    changed = true;
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Size").size(12.5).color(pal.dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::icon_button_sized(ui, &pal, Icon::Plus, "Larger (Ctrl +)", false, 28.0).clicked() {
+                            s.font_size = (s.font_size + 1.0).min(36.0);
+                            changed = true;
+                        }
+                        ui.label(RichText::new(format!("{:.0}", s.font_size)).size(13.0));
+                        if widgets::icon_button_sized(ui, &pal, Icon::Minus, "Smaller (Ctrl −)", false, 28.0).clicked() {
+                            s.font_size = (s.font_size - 1.0).max(12.0);
+                            changed = true;
+                        }
+                    });
+                });
+                let mut slider = |ui: &mut Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, step: f64| {
+                    ui.label(RichText::new(label).size(12.5).color(pal.dim));
+                    ui.spacing_mut().slider_width = inner_w - 50.0;
+                    if ui.add(egui::Slider::new(v, range).step_by(step).show_value(true)).changed() {
+                        changed = true;
+                    }
+                    ui.add_space(4.0);
+                };
+                slider(ui, "Line spacing", &mut s.line_spacing, 1.1..=2.4, 0.05);
+                slider(ui, "Paragraph spacing", &mut s.paragraph_spacing, 0.0..=2.0, 0.1);
+                if !mobile {
+                    slider(ui, "Column width", &mut s.column_width, 420.0..=1100.0, 10.0);
+                }
+                widgets::setting_row(ui, &pal, "Justify text", "", |ui| {
+                    if widgets::switch(ui, &pal, &mut s.justify).changed() {
+                        changed = true;
+                    }
+                });
+                ui.add_space(4.0);
+                widgets::setting_row(ui, &pal, "Indent paragraphs", "", |ui| {
+                    if widgets::switch(ui, &pal, &mut s.indent).changed() {
+                        changed = true;
+                    }
+                });
+            }
+            if !mobile {
+                ui.add_space(4.0);
+                widgets::setting_row(ui, &pal, "Auto-hide toolbars", "", |ui| {
+                    if widgets::switch(ui, &pal, &mut s.auto_hide_chrome).changed() {
+                        changed = true;
+                    }
+                });
+            }
+            if is_pdf {
+                ui.add_space(10.0);
+                ui.label(RichText::new("PDF layout").size(12.5).color(pal.dim));
+                let mut m = if paged { 0 } else { 1 };
+                if widgets::segmented(ui, &pal, Id::new("pdf-mode"), &mut m, &["Original pages", "Reflowed text"], inner_w) {
+                    reload = true;
+                }
+            }
+            if changed {
+                app.dirty = true;
+            }
+    };
+    if mobile {
+        if crate::ui::sheet(ctx, "typo", &pal, open, |ui| body(ui)) {
+            close = true;
+        }
+    } else {
     egui::Area::new(Id::new("typo-area"))
         .order(egui::Order::Foreground)
         .fixed_pos(pos2(screen.right() - w - 16.0, 60.0 - (1.0 - t) * 8.0))
@@ -1715,116 +2235,10 @@ fn typography(app: &mut App, ctx: &egui::Context) {
                 .inner_margin(egui::Margin::same(18))
                 .show(ui, |ui| {
                     ui.set_width(w - 36.0);
-                    let s = &mut app.lib.settings;
-                    let mut changed = false;
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Display").font(FontId::new(16.0, fam("ui-bold"))));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::icon_button_sized(ui, &pal, Icon::Close, "", false, 24.0).clicked() {
-                                close = true;
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                    let mut th = match s.theme {
-                        ThemePref::Light => 0,
-                        ThemePref::Dark => 1,
-                        ThemePref::System => 2,
-                    };
-                    if widgets::segmented(ui, &pal, Id::new("typo-theme"), &mut th, &["Light", "Dark", "Auto"], w - 36.0) {
-                        s.theme = [ThemePref::Light, ThemePref::Dark, ThemePref::System][th];
-                        changed = true;
-                    }
-                    ui.add_space(10.0);
-                    if paged {
-                        ui.label(RichText::new("Zoom").size(12.5).color(pal.dim));
-                        ui.horizontal(|ui| {
-                            if widgets::icon_button_sized(ui, &pal, Icon::Minus, "Zoom out", false, 28.0).clicked() {
-                                s.page_zoom = (s.page_zoom - 0.1).max(0.4);
-                                changed = true;
-                            }
-                            ui.label(RichText::new(format!("{:.0}%", s.page_zoom * 100.0)).size(13.0));
-                            if widgets::icon_button_sized(ui, &pal, Icon::Plus, "Zoom in", false, 28.0).clicked() {
-                                s.page_zoom = (s.page_zoom + 0.1).min(3.0);
-                                changed = true;
-                            }
-                            if widgets::text_button(ui, &pal, "Fit width", 12.5, pal.dim).clicked() {
-                                s.page_zoom = 1.0;
-                                changed = true;
-                            }
-                        });
-                        if is_pdf {
-                            ui.add_space(8.0);
-                            widgets::setting_row(ui, &pal, "Invert pages in dark mode", "", |ui| {
-                                if widgets::switch(ui, &pal, &mut s.invert_pages_dark).changed() {
-                                    changed = true;
-                                }
-                            });
-                        }
-                    } else {
-                        let mut f = if s.reader_font == ReaderFont::Serif { 0 } else { 1 };
-                        let labels = [format!("Serif · {}", util::truncate(&fonts.serif, 12)), format!("Sans · {}", util::truncate(&fonts.sans, 12))];
-                        if widgets::segmented(ui, &pal, Id::new("typo-font"), &mut f, &[labels[0].as_str(), labels[1].as_str()], w - 36.0) {
-                            s.reader_font = if f == 0 { ReaderFont::Serif } else { ReaderFont::Sans };
-                            changed = true;
-                        }
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Size").size(12.5).color(pal.dim));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if widgets::icon_button_sized(ui, &pal, Icon::Plus, "Larger (Ctrl +)", false, 28.0).clicked() {
-                                    s.font_size = (s.font_size + 1.0).min(36.0);
-                                    changed = true;
-                                }
-                                ui.label(RichText::new(format!("{:.0}", s.font_size)).size(13.0));
-                                if widgets::icon_button_sized(ui, &pal, Icon::Minus, "Smaller (Ctrl −)", false, 28.0).clicked() {
-                                    s.font_size = (s.font_size - 1.0).max(12.0);
-                                    changed = true;
-                                }
-                            });
-                        });
-                        let mut slider = |ui: &mut Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, step: f64| {
-                            ui.label(RichText::new(label).size(12.5).color(pal.dim));
-                            ui.spacing_mut().slider_width = w - 36.0 - 50.0;
-                            if ui.add(egui::Slider::new(v, range).step_by(step).show_value(true)).changed() {
-                                changed = true;
-                            }
-                            ui.add_space(4.0);
-                        };
-                        slider(ui, "Line spacing", &mut s.line_spacing, 1.1..=2.4, 0.05);
-                        slider(ui, "Paragraph spacing", &mut s.paragraph_spacing, 0.0..=2.0, 0.1);
-                        slider(ui, "Column width", &mut s.column_width, 420.0..=1100.0, 10.0);
-                        widgets::setting_row(ui, &pal, "Justify text", "", |ui| {
-                            if widgets::switch(ui, &pal, &mut s.justify).changed() {
-                                changed = true;
-                            }
-                        });
-                        ui.add_space(4.0);
-                        widgets::setting_row(ui, &pal, "Indent paragraphs", "", |ui| {
-                            if widgets::switch(ui, &pal, &mut s.indent).changed() {
-                                changed = true;
-                            }
-                        });
-                    }
-                    ui.add_space(4.0);
-                    widgets::setting_row(ui, &pal, "Auto-hide toolbars", "", |ui| {
-                        if widgets::switch(ui, &pal, &mut s.auto_hide_chrome).changed() {
-                            changed = true;
-                        }
-                    });
-                    if is_pdf {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("PDF layout").size(12.5).color(pal.dim));
-                        let mut m = if paged { 0 } else { 1 };
-                        if widgets::segmented(ui, &pal, Id::new("pdf-mode"), &mut m, &["Original pages", "Reflowed text"], w - 36.0) {
-                            reload = true;
-                        }
-                    }
-                    if changed {
-                        app.dirty = true;
-                    }
+                    body(ui);
                 });
         });
+    }
     if close {
         if let Some(r) = app.reader.as_mut() {
             r.typo_open = false;
@@ -1874,7 +2288,9 @@ fn note_dialog(app: &mut App, ctx: &egui::Context) {
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Ctrl+Enter to save").size(12.0).color(pal.faint));
+            if !crate::platform::mobile() {
+                ui.label(RichText::new("Ctrl+Enter to save").size(12.0).color(pal.faint));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::primary_button(ui, &pal, "Save note").clicked() {
                     save = true;

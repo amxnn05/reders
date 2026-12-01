@@ -1,7 +1,6 @@
 //! Discovers good system fonts via fontconfig and registers them with egui.
 
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
@@ -15,8 +14,51 @@ pub struct FontSet {
     pub sans_italic: bool,
 }
 
+/// Fonts shipped inside the Android app (there is no fontconfig there).
+#[cfg(target_os = "android")]
+const EMBEDDED: &[(&str, &[u8])] = &[
+    ("AdwaitaSans-Regular.ttf", include_bytes!("../android/fonts/AdwaitaSans-Regular.ttf")),
+    ("NotoSans-Regular.ttf", include_bytes!("../android/fonts/NotoSans-Regular.ttf")),
+    ("NotoSans-Bold.ttf", include_bytes!("../android/fonts/NotoSans-Bold.ttf")),
+    ("NotoSans-Italic.ttf", include_bytes!("../android/fonts/NotoSans-Italic.ttf")),
+    ("NotoSerif-Regular.ttf", include_bytes!("../android/fonts/NotoSerif-Regular.ttf")),
+    ("NotoSerif-Bold.ttf", include_bytes!("../android/fonts/NotoSerif-Bold.ttf")),
+    ("NotoSerif-Italic.ttf", include_bytes!("../android/fonts/NotoSerif-Italic.ttf")),
+];
+
+#[cfg(target_os = "android")]
 fn fc(pattern: &str) -> Option<(String, PathBuf)> {
-    let out = Command::new("fc-match")
+    let (family, style) = pattern.split_once(':').unwrap_or((pattern, ""));
+    let base = match family {
+        "Adwaita Sans" => "AdwaitaSans",
+        "Noto Sans" => "NotoSans",
+        "Noto Serif" => "NotoSerif",
+        _ => return None,
+    };
+    let style = match style {
+        "bold" => "Bold",
+        "italic" => "Italic",
+        _ => "Regular",
+    };
+    let want = format!("{base}-{style}.ttf");
+    let file = if EMBEDDED.iter().any(|(n, _)| *n == want) { want } else { format!("{base}-Regular.ttf") };
+    Some((family.to_string(), PathBuf::from(file)))
+}
+
+fn read_font(path: &PathBuf) -> std::io::Result<Vec<u8>> {
+    #[cfg(target_os = "android")]
+    {
+        let name = path.to_string_lossy();
+        if let Some((_, b)) = EMBEDDED.iter().find(|(n, _)| *n == name) {
+            return Ok(b.to_vec());
+        }
+    }
+    std::fs::read(path)
+}
+
+#[cfg(not(target_os = "android"))]
+fn fc(pattern: &str) -> Option<(String, PathBuf)> {
+    let out = std::process::Command::new("fc-match")
         .args(["-f", "%{family[0]}\t%{file}", pattern])
         .output()
         .ok()?;
@@ -56,7 +98,7 @@ fn find(candidates: &[&str]) -> Option<Found> {
 }
 
 fn load(defs: &mut FontDefinitions, key: &str, path: &PathBuf) -> bool {
-    match std::fs::read(path) {
+    match read_font(path) {
         Ok(bytes) => {
             defs.font_data
                 .insert(key.to_string(), Arc::new(FontData::from_owned(bytes)));

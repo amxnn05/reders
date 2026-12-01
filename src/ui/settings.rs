@@ -186,8 +186,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
         card(ui, &pal, "About", |ui| {
             ui.label(RichText::new(format!("Reders {} · library stored in {}", env!("CARGO_PKG_VERSION"), model::data_dir().display())).size(12.5).color(pal.dim));
-            ui.label(RichText::new("PDF rendering uses poppler (pdftoppm / pdftotext).").size(12.5).color(pal.dim));
+            ui.label(
+                RichText::new(if cfg!(target_os = "android") { "PDF rendering uses PDFium." } else { "PDF rendering uses poppler (pdftoppm / pdftotext)." })
+                    .size(12.5)
+                    .color(pal.dim),
+            );
         });
+        if crate::platform::mobile() {
+            ui.add_space(crate::ui::mobile::TAB_H);
+        }
 
         if changed {
             app.dirty = true;

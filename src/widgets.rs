@@ -174,17 +174,57 @@ pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool) -> Response {
 }
 
 /// Labeled row: text on the left, control on the right.
+/// A settings line: title + subtitle on the left, a control on the right.
+/// On the phone the text wraps beside small controls, and wide controls
+/// (segmented, sliders) drop onto their own line below the text.
 pub fn setting_row(ui: &mut Ui, pal: &Palette, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(egui::RichText::new(title).size(14.0).color(pal.text));
-            if !sub.is_empty() {
-                ui.label(egui::RichText::new(sub).size(12.0).color(pal.dim));
-            }
+    if !crate::platform::mobile() {
+        // Desktop: the original single-line layout.
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(egui::RichText::new(title).size(14.0).color(pal.text));
+                if !sub.is_empty() {
+                    ui.label(egui::RichText::new(sub).size(12.0).color(pal.dim));
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add);
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add);
-    });
+        return;
+    }
+    let key = ui.id().with(("setting-row-w", title));
+    let ctrl_w: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(56.0);
+    let avail = ui.available_width();
+    let text = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(egui::RichText::new(title).size(14.0).color(pal.text));
+        if !sub.is_empty() {
+            ui.label(egui::RichText::new(sub).size(12.0).color(pal.dim));
+        }
+    };
+    let measured = if avail - ctrl_w < 170.0 {
+        ui.vertical(|ui| {
+            text(ui);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| add(ui)).response.rect.width()
+        })
+        .inner
+    } else {
+        ui.horizontal(|ui| {
+            let tw = (avail - ctrl_w - 16.0).max(80.0);
+            ui.allocate_ui_with_layout(vec2(tw, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(tw);
+                text(ui);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add).response.rect.width()
+        })
+        .inner
+    };
+    // Remember the control's width (only shrinks/grows when it actually changes).
+    if (measured - ctrl_w).abs() > 1.0 && measured < avail - 4.0 {
+        ui.data_mut(|d| d.insert_temp(key, measured));
+        ui.ctx().request_repaint();
+    }
 }
 
 pub fn stars(ui: &mut Ui, pal: &Palette, rating: &mut u8, size: f32) -> bool {

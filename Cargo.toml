@@ -4,6 +4,17 @@ version = "0.1.0"
 edition = "2021"
 description = "A minimal black & white e-book library and reader"
 
+[workspace]
+members = [".", "android"]
+
+[lib]
+name = "reders"
+path = "src/lib.rs"
+
+[[bin]]
+name = "reders"
+path = "src/main.rs"
+
 [dependencies]
 eframe = "0.31"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
@@ -11,10 +22,26 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-dirs = "6"
-rfd = "0.15"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 base64 = "0.22"
+log = "0.4"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+dirs = "6"
+rfd = "0.15"
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.31", features = ["android-native-activity"] }
+pdfium-render = { version = "0.8", default-features = false, features = ["thread_safe", "pdfium_latest"] }
+jni = "0.21"
+android-activity = { version = "0.6", features = ["native-activity"] }
+libc = "0.2"
+ndk = "0.9"
+log = "0.4"
+
+# Maps the Android Back key to Escape (egui-winit 0.31 drops it).
+[patch.crates-io]
+egui-winit = { path = "third_party/egui-winit" }
 
 [profile.release]
 opt-level = 3

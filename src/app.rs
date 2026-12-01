@@ -64,6 +64,9 @@ pub struct App {
     last_frame: Instant,
     no_vsync: bool,
     wheel_pending: egui::Vec2,
+    /// Built-in file browser (phone layout).
+    pub browser: Option<crate::ui::files::FileBrowser>,
+    pub mobile: bool,
 }
 
 impl App {
@@ -115,6 +118,8 @@ impl App {
             last_frame: Instant::now(),
             no_vsync: std::env::var_os("REDERS_NO_VSYNC").is_some(),
             wheel_pending: egui::Vec2::ZERO,
+            browser: None,
+            mobile: crate::platform::mobile(),
         };
         ctx.options_mut(|o| o.line_scroll_speed = 64.0);
         // Files passed on the command line: import & open the first one.
@@ -181,6 +186,20 @@ impl App {
 
     /// Open a file dialog without blocking the UI thread.
     pub fn pick(&mut self, ctx: &egui::Context, kind: worker::Pick) {
+        if crate::platform::in_app_picker() {
+            match kind {
+                worker::Pick::ExportNotes { name, content } => {
+                    let dir = crate::platform::export_dir();
+                    let path = dir.join(name.replace(['/', '\\', ':'], "-"));
+                    match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, content)) {
+                        Ok(_) => self.toast(format!("Saved to {}", dir.display().to_string().replace("/storage/emulated/0/", ""))),
+                        Err(e) => self.toast(format!("Export failed: {e}")),
+                    }
+                }
+                kind => self.browser = Some(crate::ui::files::FileBrowser::new(kind, self.now)),
+            }
+            return;
+        }
         if self.picking {
             return;
         }
@@ -188,7 +207,7 @@ impl App {
         worker::spawn_pick(kind, self.tx.clone(), ctx.clone());
     }
 
-    fn on_picked(&mut self, ctx: &egui::Context, kind: worker::Pick, paths: Vec<PathBuf>) {
+    pub fn on_picked(&mut self, ctx: &egui::Context, kind: worker::Pick, paths: Vec<PathBuf>) {
         self.picking = false;
         let Some(first) = paths.first().cloned() else { return };
         match kind {
@@ -490,6 +509,10 @@ impl App {
         let pal = self.pal;
         let screen = ctx.screen_rect();
         let mut y = screen.bottom() - 28.0;
+        if self.mobile {
+            let safe = crate::platform::safe_area(ctx);
+            y -= safe.bottom as f32 + if self.view == View::Reader { 64.0 } else { crate::ui::mobile::TAB_H };
+        }
         let toasts: Vec<(String, f64)> = self.toasts.iter().rev().map(|t| (t.text.clone(), t.born)).collect();
         for (i, (text, born)) in toasts.into_iter().enumerate() {
             let age = self.now - born;
@@ -684,6 +707,65 @@ impl App {
         }
     }
 
+    /// Android Back (mapped to Escape): close the top-most layer, step out of
+    /// the reader / tabs, and finally send the app to the background.
+    fn mobile_back(&mut self, ctx: &egui::Context) {
+        if !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            return;
+        }
+        if crate::ui::files::is_open(self) {
+            crate::ui::files::back(self);
+        } else if self.lui.edit.is_some() {
+            self.lui.edit = None;
+        } else if self.lui.confirm_remove.is_some() {
+            self.lui.confirm_remove = None;
+        } else if self.lui.rename_collection.is_some() {
+            self.lui.rename_collection = None;
+        } else if self.view == View::Reader && self.reader.is_some() {
+            if !crate::ui::reader::back(self) {
+                self.close_reader();
+            }
+        } else if crate::ui::mobile::close_top_sheet(self) {
+        } else if self.view != View::Library {
+            self.set_view(View::Library);
+        } else if self.lui.filter != crate::ui::library::Filter::All {
+            self.lui.filter = crate::ui::library::Filter::All;
+            self.lui.appear_t0 = self.now;
+        } else {
+            crate::platform::background();
+        }
+    }
+
+    fn mobile_frame(&mut self, ctx: &egui::Context) {
+        let pal = self.pal;
+        let safe = crate::platform::safe_area(ctx);
+        crate::platform::set_immersive(false);
+        let t = progress_since(self.now, self.view_t0, 0.3);
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
+        let side = if ctx.screen_rect().width() > 600.0 { 32 } else { 18 };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin {
+                left: side + safe.left,
+                right: side + safe.right,
+                top: 12 + safe.top,
+                bottom: 0,
+            }))
+            .show(ctx, |ui| {
+                ui.multiply_opacity(t);
+                ui.add_space((1.0 - t) * 12.0);
+                match self.view {
+                    View::Library => crate::ui::mobile::library(self, ui),
+                    View::Stats => crate::ui::stats::show(self, ui),
+                    View::Settings => crate::ui::settings::show(self, ui),
+                    View::Reader => {}
+                }
+            });
+        crate::ui::mobile::tab_bar(self, ctx);
+        crate::ui::mobile::sheets(self, ctx);
+    }
+
     fn close_reader_if_open(&mut self) {
         if self.reader.is_some() {
             self.close_reader();
@@ -695,7 +777,10 @@ impl App {
         let pal = self.pal;
         egui::Area::new(Id::new("import-progress"))
             .order(egui::Order::Foreground)
-            .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -20.0))
+            .anchor(
+                if self.mobile { Align2::CENTER_TOP } else { Align2::RIGHT_BOTTOM },
+                if self.mobile { vec2(0.0, crate::platform::safe_area(ctx).top as f32 + 12.0) } else { vec2(-20.0, -20.0) },
+            )
             .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -761,7 +846,13 @@ impl eframe::App for App {
         self.poll(ctx);
         self.theme_tick(ctx);
         self.track_reading(ctx);
-        self.shortcuts(ctx);
+        if self.mobile {
+            crate::platform::frame_tick();
+            crate::platform::set_light_bars(self.pal.dark < 0.5);
+            self.mobile_back(ctx);
+        } else {
+            self.shortcuts(ctx);
+        }
         self.covers.set_gray(self.lib.settings.grayscale_covers);
 
         match self.view {
@@ -769,6 +860,7 @@ impl eframe::App for App {
                 crate::ui::reader::show(self, ctx);
             }
             View::Reader => self.set_view(View::Library),
+            _ if self.mobile => self.mobile_frame(ctx),
             _ => {
                 self.sidebar(ctx);
                 if self.view == View::Library {
@@ -795,13 +887,19 @@ impl eframe::App for App {
         }
 
         crate::ui::library::dialogs(self, ctx);
-        self.handle_drops(ctx);
+        crate::ui::files::show(self, ctx);
+        if !self.mobile {
+            self.handle_drops(ctx);
+        }
         self.loading_ui(ctx);
         self.import_progress_ui(ctx);
-        self.command_palette(ctx);
+        if !self.mobile {
+            self.command_palette(ctx);
+        }
         self.toasts_ui(ctx);
 
-        if self.dirty && self.now - self.last_save > 4.0 {
+        let save_every = if self.mobile { 1.5 } else { 4.0 };
+        if self.dirty && self.now - self.last_save > save_every {
             if let Some(r) = &self.reader {
                 r.save_position(&mut self.lib);
             }

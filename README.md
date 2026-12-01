@@ -2,7 +2,7 @@
 
 # Reders
 
-A minimal, black & white e-book library and reader for Linux, written in Rust (egui).
+A minimal, black & white e-book library and reader for Linux and Android, written in Rust (egui).
 
 ## Run
 
@@ -13,6 +13,24 @@ cargo run --release -- book.epub # import & open a file (or a folder)
 ```
 
 PDF support needs poppler (`pdftoppm`, `pdftotext`, `pdfinfo`).
+
+## Android
+
+The same app (shared code in `src/`) with a phone layout: a floating liquid-glass tab bar
+(press and slide to switch tabs; the selection swells into a clear water-drop lens), bottom
+sheets, a built-in file browser, tap zones for turning pages, pinch to zoom, and a scrubber.
+While reading full screen the status bar hides. PDFs are rendered with PDFium.
+
+```sh
+rustup target add aarch64-linux-android
+android/build.sh             # → target/android/reders.apk
+android/build.sh --install   # build, install and launch on a phone over adb
+android/build.sh --abi all   # arm64 + x86_64 (emulator)
+```
+
+Needs the Android SDK (build-tools, a platform), the NDK, and a JDK (Android Studio's
+bundled one is found automatically). PDFium is downloaded on the first build. On first use
+the app asks for "All files access" so it can read books from Downloads, Books, Documents.
 
 ## Formats
 EPUB (with images, TOC and anchors) · PDF (page view or reflowed text) · FB2 · CBZ comics · TXT · Markdown · HTML

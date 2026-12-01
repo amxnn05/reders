@@ -202,7 +202,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 });
             }
         }
-        ui.add_space(40.0);
+        ui.add_space(if crate::platform::mobile() { crate::ui::mobile::TAB_H + 20.0 } else { 40.0 });
         let _ = Id::new("stats");
     });
 }

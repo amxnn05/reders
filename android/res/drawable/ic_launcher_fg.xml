@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Reders mark (assets/logo.svg) scaled into the adaptive-icon safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="512" android:viewportHeight="512">
+    <group android:scaleX="0.62" android:scaleY="0.62" android:pivotX="256" android:pivotY="256">
+        <path android:fillColor="#FAFAFA" android:pathData="M248 170 C210 146 160 140 112 148 L112 352 C160 344 210 350 248 374 Z"/>
+        <path android:fillColor="#FAFAFA" android:pathData="M264 170 C302 146 352 140 400 148 L400 352 C352 344 302 350 264 374 Z"/>
+        <path android:fillColor="#0A0A0A" android:pathData="M334 132 L370 132 L370 238 L352 222 L334 238 Z"/>
+    </group>
+</vector>

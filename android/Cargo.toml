@@ -1,0 +1,19 @@
+[package]
+name = "reders-android"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "reders_android"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+reders = { path = ".." }
+eframe = { version = "0.31", features = ["android-native-activity"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.14"
+log = "0.4"

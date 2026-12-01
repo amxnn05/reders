@@ -1,17 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
-mod covers;
-mod fonts;
-mod formats;
-mod icons;
-mod model;
-mod theme;
-mod ui;
-mod util;
-mod widgets;
-mod worker;
-
 use std::path::PathBuf;
 
 use eframe::egui;
@@ -33,6 +21,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Reders",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, args)))),
+        Box::new(move |cc| Ok(Box::new(reders::App::new(cc, args)))),
     )
 }

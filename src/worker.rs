@@ -33,6 +33,14 @@ pub enum Pick {
     ExportNotes { name: String, content: String },
 }
 
+#[cfg(target_os = "android")]
+pub fn spawn_pick(kind: Pick, tx: Sender<Msg>, ctx: egui::Context) {
+    // Android uses the in-app file browser; there are no system dialogs to run.
+    let _ = tx.send(Msg::Picked(kind, vec![]));
+    ctx.request_repaint();
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn spawn_pick(kind: Pick, tx: Sender<Msg>, ctx: egui::Context) {
     std::thread::spawn(move || {
         let paths: Vec<PathBuf> = match &kind {

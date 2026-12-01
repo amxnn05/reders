@@ -350,15 +350,11 @@ pub struct Library {
 }
 
 pub fn data_dir() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("reders")
+    crate::platform::data_dir()
 }
 
 pub fn cache_dir() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(|| std::env::temp_dir())
-        .join("reders")
+    crate::platform::cache_dir()
 }
 
 pub fn covers_dir() -> PathBuf {
