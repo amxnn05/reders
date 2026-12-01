@@ -90,6 +90,15 @@ pub struct ReaderState {
     action: Option<usize>,
     action_last: usize,
     pinch: f32,
+    // phone PDF / comic view
+    pz: f32,
+    pz_anim: Option<(f32, f32, f64, egui::Pos2)>,
+    pan: egui::Vec2,
+    set_pan: bool,
+    pending_tap: Option<(egui::Pos2, f64)>,
+    last_zoom_at: f64,
+    pill_at: f64,
+    last_page_seen: usize,
 }
 
 impl ReaderState {
@@ -152,6 +161,14 @@ impl ReaderState {
             action: None,
             action_last: 0,
             pinch: 1.0,
+            pz: 1.0,
+            pz_anim: None,
+            pan: egui::Vec2::ZERO,
+            set_pan: false,
+            pending_tap: None,
+            last_zoom_at: -10.0,
+            pill_at: -10.0,
+            last_page_seen: usize::MAX,
             doc,
         }
     }
@@ -473,7 +490,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .frame(egui::Frame::new().fill(pal.bg))
         .show(ctx, |ui| {
             let paged = app.reader.as_ref().map(|r| r.paged()).unwrap_or(false);
-            if paged {
+            if paged && app.mobile {
+                pages_view_mobile(app, ui);
+            } else if paged {
                 pages_view(app, ui);
             } else {
                 text_view(app, ui);
@@ -511,6 +530,9 @@ pub fn back(app: &mut App) -> bool {
 fn pinch_zoom(app: &mut App, ctx: &egui::Context) {
     let z = ctx.input(|i| if i.multi_touch().is_some() { i.zoom_delta() } else { 1.0 });
     let Some(r) = app.reader.as_mut() else { return };
+    if r.paged() {
+        return; // the page view zooms around the fingers itself
+    }
     if (z - 1.0).abs() < 0.001 {
         // commit the gesture to whole font sizes when fingers lift
         r.pinch = 1.0;
@@ -1339,6 +1361,270 @@ fn pages_view(app: &mut App, ui: &mut Ui) {
     // evict far pages
     let cur = r.current_page;
     r.pages.retain(|&k, _| (k as i64 - cur as i64).abs() <= 12);
+}
+
+// ───────────────────────────── Phone page view (PDF / comics) ─────────────────────────────
+
+const PZ_MAX: f32 = 5.0;
+const PZ_DOUBLE: f32 = 2.5;
+
+/// Re-anchor the scroll position so the content point under `focal` (viewport
+/// coordinates) stays put when the page zoom goes from `z0` to `z1`.
+#[allow(clippy::too_many_arguments)]
+fn anchor_zoom(pan: egui::Vec2, focal: egui::Vec2, z0: f32, z1: f32, fit_w: f32, aspect: f32, gap: f32, top: f32, view_w: f32, side: f32) -> egui::Vec2 {
+    let geom = |z: f32| {
+        let w = fit_w * z;
+        let slot = w * aspect + gap;
+        let content_w = view_w.max(w + side);
+        let x0 = (content_w - w) / 2.0;
+        (w, slot, x0)
+    };
+    let (w0, slot0, x00) = geom(z0);
+    let (w1, slot1, x01) = geom(z1);
+    let cy = pan.y + focal.y;
+    let idx = (cy - top) / slot0;
+    let ny = top + idx * slot1 - focal.y;
+    let cx = pan.x + focal.x;
+    let u = (cx - x00) / w0.max(1.0);
+    let nx = x01 + u * w1 - focal.x;
+    vec2(nx, ny)
+}
+
+fn pages_view_mobile(app: &mut App, ui: &mut Ui) {
+    let pal = app.pal;
+    let now = app.now;
+    let invert = pal.dark > 0.5 && app.lib.settings.invert_pages_dark && app.reader.as_ref().map(|r| r.format == Format::Pdf).unwrap_or(false);
+    let ctx = ui.ctx().clone();
+    let Some(r) = app.reader.as_mut() else { return };
+    let Content::Pages { count, aspect } = r.doc.content else { return };
+    if r.pages_inverted != invert {
+        r.pages_inverted = invert;
+        r.pages.clear();
+        r.page_req.clear();
+    }
+    let view = ui.max_rect();
+    let avail = view.size();
+    let side = 12.0;
+    let gap = 12.0;
+    let fit_w = (avail.x - side).min(920.0).max(160.0);
+    let top = r.top_pad;
+
+    // ── gestures ──
+    let pinch = ctx.input(|i| i.multi_touch());
+    let mut zoom_to: Option<(f32, egui::Pos2)> = None;
+    if let Some(mt) = pinch {
+        if (mt.zoom_delta - 1.0).abs() > 0.0005 {
+            let z1 = (r.pz * mt.zoom_delta).clamp(1.0, PZ_MAX);
+            zoom_to = Some((z1, mt.center_pos));
+        }
+        r.pz_anim = None;
+        r.pending_tap = None;
+    }
+    if let Some((from, to, start, focal)) = r.pz_anim {
+        let t = if util::reduced_motion() { 1.0 } else { ease_out_cubic(((now - start) as f32 / 0.32).clamp(0.0, 1.0)) };
+        zoom_to = Some((from + (to - from) * t, focal));
+        if t >= 1.0 {
+            r.pz_anim = None;
+        }
+        ctx.request_repaint();
+    }
+    if let Some((z1, focal)) = zoom_to {
+        if (z1 - r.pz).abs() > 0.0001 {
+            let f = focal - view.min;
+            let mut p = anchor_zoom(r.pan, f, r.pz, z1, fit_w, aspect, gap, top, avail.x, side);
+            if let Some(mt) = pinch {
+                p -= mt.translation_delta;
+            }
+            r.pz = z1;
+            r.pan = p;
+            r.set_pan = true;
+            r.last_zoom_at = now;
+            r.pill_at = now;
+        } else if let Some(mt) = pinch {
+            r.pan -= mt.translation_delta;
+            r.set_pan = true;
+        }
+    }
+
+    // ── layout ──
+    let base_w = fit_w * r.pz;
+    let page_h = base_w * aspect;
+    let slot = page_h + gap;
+    let total_h = top + count as f32 * slot + 140.0;
+    let content_w = avail.x.max(base_w + side);
+    let max_pan = vec2((content_w - avail.x).max(0.0), (total_h - avail.y).max(0.0));
+    let ppp = ctx.pixels_per_point();
+    let zooming = pinch.is_some() || r.pz_anim.is_some() || now - r.last_zoom_at < 0.25;
+    let bucket = ((((base_w * ppp) / 256.0).ceil() * 256.0) as u32).clamp(512, 2816);
+
+    // Page jumps (tap zones, contents, scrubber) animate vertically.
+    if let Some((p, animate)) = r.page_jump.take() {
+        // page top lands just under the top bar
+        let target = (p as f32 * slot).clamp(0.0, max_pan.y);
+        if animate && (target - r.offset).abs() < slot * 6.0 && !util::reduced_motion() {
+            r.scroll_anim = Some((r.anim_offset(now).unwrap_or(r.offset), target, now));
+        } else {
+            r.scroll_anim = None;
+            r.pan.y = target;
+            r.set_pan = true;
+            r.current_page = p;
+        }
+    }
+    let mut sa = egui::ScrollArea::both()
+        .id_salt(("pages-m", &r.book_id))
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .enable_scrolling(pinch.is_none());
+    if let Some(v) = r.anim_offset(now) {
+        r.pan.y = v;
+        r.set_pan = true;
+        if r.scroll_anim.map(|a| now - a.2 > 0.34).unwrap_or(false) {
+            r.scroll_anim = None;
+        } else {
+            ctx.request_repaint();
+        }
+    }
+    if r.set_pan {
+        r.pan = vec2(r.pan.x.clamp(0.0, max_pan.x), r.pan.y.clamp(0.0, max_pan.y));
+        sa = sa.scroll_offset(r.pan);
+        r.set_pan = false;
+    }
+
+    let mut wanted: Vec<usize> = vec![];
+    let out = sa.show_viewport(ui, |ui, vp| {
+        let origin = ui.min_rect().min;
+        ui.set_min_size(vec2(content_w, total_h));
+        let first = (((vp.min.y - top) / slot).floor().max(0.0)) as usize;
+        let last = ((((vp.max.y - top) / slot).ceil()) as usize).min(count.saturating_sub(1));
+        r.current_page = (((vp.center().y - top) / slot).floor().max(0.0) as usize).min(count.saturating_sub(1));
+        for i in first..=last.max(first) {
+            if i >= count {
+                break;
+            }
+            let rect = Rect::from_min_size(origin + vec2((content_w - base_w) / 2.0, top + i as f32 * slot), vec2(base_w, page_h));
+            widgets::shadow(ui, &pal, rect, 0.3, 2);
+            let paper = if invert { Color32::from_gray(12) } else { Color32::WHITE };
+            ui.painter().rect_filled(rect, CornerRadius::same(2), if r.format == Format::Pdf { paper } else { pal.surface });
+            match r.pages.get(&i) {
+                Some(pt) => {
+                    let a = progress_since(now, pt.at, 0.3);
+                    if a < 1.0 {
+                        ctx.request_repaint();
+                    }
+                    let sz = pt.tex.size_vec2();
+                    let fit = (rect.width() / sz.x).min(rect.height() / sz.y);
+                    let ir = Rect::from_center_size(rect.center(), sz * fit);
+                    ui.painter().image(pt.tex.id(), ir, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(a));
+                    if pt.width != bucket && !zooming {
+                        wanted.push(i);
+                    }
+                }
+                None => {
+                    widgets::spinner(ui, rect.center(), 10.0, pal.faint);
+                    wanted.push(i);
+                }
+            }
+        }
+        for i in [last + 1, first.saturating_sub(1), last + 2] {
+            if i < count && !r.pages.contains_key(&i) {
+                wanted.push(i);
+            }
+        }
+    });
+    if (out.state.offset - r.pan).length() > 0.5 {
+        r.pill_at = now;
+    }
+    // Taps: single (delayed so a second tap can make it a double), double = zoom.
+    // Registered after the scroll area so it sits on top: egui routes clicks
+    // here and drags (scrolling, flings) to the scroll area underneath.
+    let bg = ui.interact(view, Id::new("pages-tap"), Sense::click());
+    if bg.clicked() && pinch.is_none() {
+        if let Some(p) = bg.interact_pointer_pos() {
+            match r.pending_tap {
+                Some((q, t)) if now - t < 0.3 && (p - q).length() < 60.0 => {
+                    r.pending_tap = None;
+                    let to = if r.pz > 1.05 { 1.0 } else { PZ_DOUBLE };
+                    r.pz_anim = Some((r.pz, to, now, p));
+                }
+                _ => r.pending_tap = Some((p, now)),
+            }
+        }
+    }
+    if let Some((p, t)) = r.pending_tap {
+        if now - t >= 0.3 {
+            r.pending_tap = None;
+            if r.pz > 1.02 {
+                // zoomed in: taps only show / hide the toolbars
+                r.chrome_on = !r.chrome_on;
+                r.chrome_anchor = r.offset;
+            } else {
+                tap(r, p.x - view.left(), avail.x, now);
+            }
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
+    }
+
+
+    r.pan = out.state.offset;
+    r.offset = out.state.offset.y;
+    r.viewport_h = out.inner_rect.height();
+    r.content_h = out.content_size.y;
+    r.progress = if count <= 1 { 1.0 } else { (r.current_page as f32 / (count - 1) as f32).clamp(0.0, 1.0) };
+    r.chapter = r.current_page;
+    if r.current_page != r.last_page_seen {
+        r.last_page_seen = r.current_page;
+        r.pill_at = now;
+        app.dirty = true;
+    }
+    if r.chrome_on && (r.offset - r.chrome_anchor).abs() > 48.0 {
+        r.chrome_on = false;
+    }
+    if !r.chrome_on {
+        r.chrome_anchor = r.offset;
+    }
+
+    // Page / zoom pill, in liquid glass, while scrolling or zooming.
+    let age = (now - r.pill_at) as f32;
+    let pill_a = if age < 1.1 { 1.0 } else { (1.0 - (age - 1.1) / 0.35).max(0.0) };
+    if pill_a > 0.0 {
+        ctx.request_repaint();
+        let text = if now - r.last_zoom_at < 1.1 { format!("{:.0}%", r.pz * 100.0) } else { format!("{} / {}", r.current_page + 1, count) };
+        let galley = ui.painter().layout_no_wrap(text, FontId::new(13.5, fam("ui-bold")), Color32::PLACEHOLDER);
+        let size = galley.size() + vec2(28.0, 14.0);
+        let y = view.bottom() - crate::platform::safe_area(&ctx).bottom as f32 - 90.0;
+        let pr = Rect::from_center_size(pos2(view.center().x, y + (1.0 - pill_a) * 6.0), size);
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, Id::new("page-pill")));
+        let painter = painter.with_clip_rect(view);
+        let tint = lerp_color(Color32::WHITE, Color32::from_gray(18), pal.dark);
+        if pill_a > 0.99 {
+            crate::glass::liquid(&painter, pr, size.y / 2.0, tint, 0.55, 0.4, 0.8);
+            crate::glass::rim(&painter, &pal, pr, size.y / 2.0, 0.8);
+        } else {
+            painter.rect_filled(pr, CornerRadius::same((size.y / 2.0) as u8), alpha(tint, 0.85 * pill_a));
+        }
+        painter.galley(pr.center() - galley.size() / 2.0, galley, alpha(pal.text, pill_a));
+    }
+
+    // Render requests; while zooming the old texture is stretched instead.
+    for p in wanted {
+        if r.page_req.contains(&(p, bucket)) {
+            continue;
+        }
+        r.page_req.insert((p, bucket));
+        app.pages.request(PageReq {
+            book_id: r.book_id.clone(),
+            path: r.path.clone(),
+            format: r.format,
+            page: p,
+            width: bucket,
+            invert,
+        });
+    }
+    // Big zoomed pages are heavy on a phone: keep fewer of them around.
+    let keep = if bucket > 1600 { 3 } else { 8 };
+    let cur = r.current_page;
+    r.pages.retain(|&k, _| (k as i64 - cur as i64).abs() <= keep);
 }
 
 // ───────────────────────────── Chrome (top & bottom bars) ─────────────────────────────
