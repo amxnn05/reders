@@ -254,6 +254,8 @@ pub struct Settings {
     pub folders: Vec<PathBuf>,
     pub scan_on_start: bool,
     pub page_zoom: f32,
+    /// Phone: turn pages with a page-curl instead of scrolling.
+    pub page_flip: bool,
 }
 
 impl Default for Settings {
@@ -279,6 +281,7 @@ impl Default for Settings {
             folders: vec![],
             scan_on_start: true,
             page_zoom: 1.0,
+            page_flip: false,
         }
     }
 }

@@ -99,6 +99,37 @@ pub struct ReaderState {
     last_zoom_at: f64,
     pill_at: f64,
     last_page_seen: usize,
+    // phone flip mode
+    flip: Option<Flip>,
+    flip_page: usize,
+    flip_chapter: usize,
+    flip_pages: Vec<f32>,
+    flip_rows: Vec<(f32, f32)>,
+    flip_block_tops: Vec<f32>,
+    flip_block_rects: Vec<(usize, Rect)>,
+    flip_want_last: bool,
+    /// the page drawn this frame is not the one flip mode will show (re-paginating)
+    flip_stale: bool,
+    /// tallest page area seen; pagination uses it so showing / hiding the
+    /// status bar never re-paginates the chapter
+    stable_h: f32,
+}
+
+/// A page turn in progress (phone flip mode).
+#[derive(Clone, Copy)]
+struct Flip {
+    /// +1 = to the next page, -1 = back
+    dir: i32,
+    /// 0 = snapshot of the old page taken this frame, 1 = turning, 2 = one last frame
+    stage: u8,
+    /// how far the curling sheet has turned over (0 flat .. 1 gone)
+    turn: f32,
+    drag: bool,
+    anim: Option<(f32, f32, f64)>,
+    from: (usize, usize),
+    tilt: f32,
+    back_captured: bool,
+    horizontal: bool,
 }
 
 impl ReaderState {
@@ -169,6 +200,16 @@ impl ReaderState {
             last_zoom_at: -10.0,
             pill_at: -10.0,
             last_page_seen: usize::MAX,
+            flip: None,
+            flip_page: 0,
+            flip_chapter: usize::MAX,
+            flip_pages: vec![0.0],
+            flip_rows: vec![],
+            flip_block_tops: vec![],
+            flip_block_rects: vec![],
+            flip_want_last: false,
+            flip_stale: false,
+            stable_h: 0.0,
             doc,
         }
     }
@@ -830,8 +871,32 @@ fn text_view(app: &mut App, ui: &mut Ui) {
     let tx = app.tx.clone();
     let gray = app.lib.settings.grayscale_covers;
     let mobile = app.mobile;
+    let flip = mobile && app.lib.settings.page_flip;
+    let safe_bottom = crate::platform::safe_area(ui.ctx()).bottom as f32;
     let ctx = ui.ctx().clone();
+    let view = ui.max_rect();
     let Some(r) = app.reader.as_mut() else { return };
+    // Flip mode geometry: the text area of a page (relative to the view top).
+    r.stable_h = r.stable_h.max(view.height());
+    let page_top = r.safe_top + 22.0;
+    let page_bottom = r.stable_h - safe_bottom - 30.0;
+    if flip {
+        if r.flip_chapter != r.chapter {
+            r.flip_chapter = r.chapter;
+            r.flip_page = 0;
+            r.flip_pages = vec![0.0];
+            r.flip_rows.clear();
+            r.flip_block_tops.clear();
+        }
+        r.scroll_anim = None;
+        r.chapter_t0 = now - 10.0; // no fade: the curl is the transition
+    }
+    let shown_page = r.flip_page;
+    let flip_offset = r.flip_pages.get(r.flip_page).copied().unwrap_or(0.0);
+    let flip_cut = r.flip_pages.get(r.flip_page + 1).map(|n| n + page_top - flip_offset).unwrap_or(f32::INFINITY);
+    let mut rows: Vec<(f32, f32)> = vec![];
+    let mut block_tops: Vec<f32> = vec![];
+    let mut block_rects: Vec<(usize, Rect)> = vec![];
     let book = app.lib.books.iter().find(|b| b.id == r.book_id).cloned().unwrap_or_default();
     // Taps that land between paragraphs (phone): page turns / toolbar toggle.
     let mut tapped: Option<f32> = None;
@@ -859,7 +924,12 @@ fn text_view(app: &mut App, ui: &mut Ui) {
     let mut sa = egui::ScrollArea::vertical()
         .id_salt(("chapter", &r.book_id, chapter_idx))
         .auto_shrink([false, false]);
-    if let Some(v) = r.anim_offset(now) {
+    if flip {
+        sa = sa
+            .enable_scrolling(false)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .vertical_scroll_offset(flip_offset);
+    } else if let Some(v) = r.anim_offset(now) {
         sa = sa.vertical_scroll_offset(v);
         if r.scroll_anim.map(|a| now - a.2 > 0.34).unwrap_or(false) {
             r.scroll_anim = None;
@@ -882,6 +952,15 @@ fn text_view(app: &mut App, ui: &mut Ui) {
     let mut close = false;
 
     let out = sa.show(ui, |ui| {
+        let content_top = ui.min_rect().top();
+        if flip {
+            // only the lines that fit on this page
+            let c = ui.clip_rect();
+            // Only this page's lines: hide the previous page's tail above the
+            // text area and the next page's head below it.
+            let top = if r.flip_page == 0 { 0.0 } else { page_top - 1.0 };
+            ui.set_clip_rect(c.intersect(Rect::from_min_max(pos2(c.left() - 100.0, c.top() + top), pos2(c.right() + 100.0, c.top() + flip_cut))));
+        }
         ui.multiply_opacity(t);
         ui.add_space(r.top_pad + (1.0 - t) * 24.0);
         let clip = ui.clip_rect();
@@ -901,9 +980,11 @@ fn text_view(app: &mut App, ui: &mut Ui) {
                         _ => 0.0,
                     };
                     ui.add_space(before);
+                    block_tops.push(ui.cursor().top() - content_top);
                     let bg_idx = ui.painter().add(Shape::Noop);
                     let resp_rect: Rect;
                     let mut resp_opt: Option<egui::Response> = None;
+                    let rows_before = rows.len();
                     match &block.kind {
                         BlockKind::Rule => {
                             let (rect, rr) = ui.allocate_exact_size(vec2(col_w, s.font_size * 2.0), if mobile { Sense::click() } else { Sense::hover() });
@@ -960,7 +1041,14 @@ fn text_view(app: &mut App, ui: &mut Ui) {
                                 .horizontal(|ui| {
                                     ui.add_space(indent);
                                     if mobile {
-                                        ui.add(Label::new(job).selectable(false).sense(Sense::click()).wrap())
+                                        // Lay out here so flip mode knows where each line is.
+                                        let galley = ui.fonts(|f| f.layout_job(job));
+                                        let row_rects: Vec<Rect> = galley.rows.iter().map(|r| r.rect).collect();
+                                        let resp = ui.add(Label::new(galley).selectable(false).sense(Sense::click()));
+                                        for rr in row_rects {
+                                            rows.push((resp.rect.top() + rr.top() - content_top, resp.rect.top() + rr.bottom() - content_top));
+                                        }
+                                        resp
                                     } else {
                                         ui.add(Label::new(job).selectable(true).wrap())
                                     }
@@ -1023,7 +1111,12 @@ fn text_view(app: &mut App, ui: &mut Ui) {
                             }
                         }
                     }
-                    if r.pending_jump == Some(bi) {
+                    if rows.len() == rows_before {
+                        // images, rules: one unbreakable "line"
+                        rows.push((resp_rect.top() - content_top, resp_rect.bottom() - content_top));
+                    }
+                    block_rects.push((bi, resp_rect));
+                    if r.pending_jump == Some(bi) && !flip {
                         ui.scroll_to_rect(Rect::from_min_size(resp_rect.min - vec2(0.0, r.top_pad), resp_rect.size()), Some(Align::TOP));
                         r.pending_jump = None;
                     }
@@ -1080,7 +1173,7 @@ fn text_view(app: &mut App, ui: &mut Ui) {
 
                 // Chapter end
                 ui.add_space(56.0);
-                ui.vertical_centered(|ui| {
+                let end = ui.vertical_centered(|ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     let (rr, _) = ui.allocate_exact_size(vec2(60.0, 1.0), Sense::hover());
                     ui.painter().rect_filled(rr, 0.0, pal.border_strong);
@@ -1120,7 +1213,8 @@ fn text_view(app: &mut App, ui: &mut Ui) {
                         }
                     }
                 });
-                ui.add_space(160.0);
+                rows.push((end.response.rect.top() - content_top - 40.0, end.response.rect.bottom() - content_top));
+                ui.add_space(if flip { view.height() + 160.0 } else { 160.0 });
             });
         });
     });
@@ -1128,10 +1222,30 @@ fn text_view(app: &mut App, ui: &mut Ui) {
     r.offset = out.state.offset.y;
     r.viewport_h = out.inner_rect.height();
     r.content_h = out.content_size.y;
+    if flip {
+        r.flip_pages = paginate(&rows, page_top, page_bottom);
+        r.flip_rows = rows;
+        r.flip_block_tops = block_tops;
+        r.flip_block_rects = block_rects;
+        if r.flip_want_last {
+            r.flip_want_last = false;
+            r.flip_page = r.flip_pages.len().saturating_sub(1);
+        }
+        if let Some(b) = r.pending_jump.take() {
+            let y = r.flip_block_tops.get(b).copied().unwrap_or(0.0) - page_top;
+            r.flip_page = r.flip_pages.iter().rposition(|&o| o <= y + 1.0).unwrap_or(0);
+        }
+        r.flip_page = r.flip_page.min(r.flip_pages.len().saturating_sub(1));
+        r.flip_stale = r.flip_page != shown_page;
+    }
     r.top_block = top_block.unwrap_or(0);
     r.visible = (r.top_block, last_visible.max(r.top_block));
     let max = r.max_offset();
     r.frac = if max <= 1.0 { 1.0 } else { (r.offset / max).clamp(0.0, 1.0) };
+    if flip {
+        let n = r.flip_pages.len();
+        r.frac = if r.flip_rows.is_empty() { 0.0 } else if n <= 1 { 1.0 } else { r.flip_page as f32 / (n - 1) as f32 };
+    }
     if let Some(&before) = r.chars_before.get(chapter_idx) {
         let chars = r.chapters()[chapter_idx].chars;
         let p = (before as f32 + chars as f32 * r.frac) / r.total_chars as f32;
@@ -1143,7 +1257,7 @@ fn text_view(app: &mut App, ui: &mut Ui) {
     if go_prev {
         r.prev_section(now);
     }
-    if let Some(x) = tapped {
+    if let (Some(x), false) = (tapped, flip) {
         let w = ui.max_rect().width();
         tap(r, x - ui.max_rect().left(), w, now);
     }
@@ -1166,6 +1280,11 @@ fn text_view(app: &mut App, ui: &mut Ui) {
     apply_block_acts(app, &ctx, acts);
     if close {
         app.close_reader();
+        return;
+    }
+    if flip {
+        let paper = pal.bg;
+        flip_layer(app, ui, view, paper);
     }
 }
 
@@ -1363,6 +1482,206 @@ fn pages_view(app: &mut App, ui: &mut Ui) {
     r.pages.retain(|&k, _| (k as i64 - cur as i64).abs() <= 12);
 }
 
+// ───────────────────────────── Flip mode (phone) ─────────────────────────────
+
+/// Split a chapter into pages at line boundaries. `rows` are (top, bottom) of
+/// every line in content coordinates; a page shows content y from
+/// `offset + top` to `offset + bottom` of the view. Returns page start offsets.
+fn paginate(rows: &[(f32, f32)], top: f32, bottom: f32) -> Vec<f32> {
+    let h = (bottom - top).max(40.0);
+    let mut pages = vec![0.0];
+    let mut o = 0.0f32;
+    while pages.len() < 20_000 {
+        let limit = o + bottom;
+        let Some(&(rt, _)) = rows.iter().find(|r| r.1 > limit + 0.5) else { break };
+        let mut n = rt - top;
+        if n <= o + 1.0 {
+            n = o + h; // a single line taller than a page
+        }
+        pages.push(n);
+        o = n;
+    }
+    pages
+}
+
+/// Begin turning a page (`dir` +1 next, -1 back). Snapshots the page shown this
+/// frame and moves the reader to the new page for the next frame.
+fn start_flip(r: &mut ReaderState, dir: i32, drag: bool, tilt: f32, horizontal: bool, now: f64, painter: &egui::Painter, view: Rect) -> bool {
+    let from;
+    if r.paged() {
+        let count = r.doc.sections();
+        let cur = r.flip_page.min(count.saturating_sub(1));
+        let next = cur as i64 + dir as i64;
+        if next < 0 || next >= count as i64 {
+            return false;
+        }
+        from = (0, cur);
+        r.flip_page = next as usize;
+        r.current_page = r.flip_page;
+    } else {
+        let chapters = r.chapters().len();
+        from = (r.chapter, r.flip_page);
+        if dir > 0 {
+            if r.flip_page + 1 < r.flip_pages.len() {
+                r.flip_page += 1;
+            } else if r.chapter + 1 < chapters {
+                r.chapter += 1;
+            } else {
+                return false;
+            }
+        } else if r.flip_page > 0 {
+            r.flip_page -= 1;
+        } else if r.chapter > 0 {
+            r.chapter -= 1;
+            r.flip_want_last = true;
+        } else {
+            return false;
+        }
+    }
+    crate::curl::capture(painter, view, 0);
+    let (a, b) = if dir > 0 { (0.0, 1.0) } else { (1.0, 0.0) };
+    r.flip = Some(Flip {
+        dir,
+        stage: 0,
+        turn: a,
+        drag,
+        anim: if drag { None } else { Some((a, b, now)) },
+        from,
+        tilt,
+        back_captured: false,
+        horizontal,
+    });
+    r.chrome_on = false;
+    true
+}
+
+/// Gestures and the page-curl overlay for flip mode. Call after the page content.
+fn flip_layer(app: &mut App, ui: &mut Ui, view: Rect, paper: Color32) {
+    let now = app.now;
+    let ctx = ui.ctx().clone();
+    let painter = ui.painter().clone();
+    let Some(r) = app.reader.as_mut() else { return };
+    let (w, h) = (view.width(), view.height());
+    let radius = (w * 0.1).clamp(24.0, 64.0);
+    let hit = ui.interact(view, Id::new("flip-hit"), Sense::click_and_drag());
+    let busy = r.flip.is_some();
+
+    if hit.secondary_clicked() && !busy && !r.paged() {
+        // long-press a paragraph
+        if let Some(p) = hit.interact_pointer_pos() {
+            if let Some(&(bi, _)) = r.flip_block_rects.iter().find(|(_, rc)| rc.expand(6.0).contains(p)) {
+                r.action = Some(bi);
+            }
+        }
+    } else if hit.clicked() && !busy {
+        if let Some(p) = hit.interact_pointer_pos() {
+            let x = p.x - view.left();
+            let tilt = ((p.y - view.center().y) / h) * 0.3;
+            if x < w * 0.28 {
+                start_flip(r, -1, false, tilt, true, now, &painter, view);
+            } else if x > w * 0.72 {
+                start_flip(r, 1, false, tilt, true, now, &painter, view);
+            } else {
+                r.chrome_on = !r.chrome_on;
+                r.chrome_anchor = r.offset;
+            }
+        }
+    }
+
+    // Drag: the sheet follows the finger.
+    if hit.dragged() {
+        let (origin, cur) = ctx.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()));
+        if let (Some(o), Some(c)) = (origin, cur) {
+            let d = c - o;
+            if r.flip.is_none() && d.length() > 14.0 {
+                let horizontal = d.x.abs() >= d.y.abs();
+                let dir = if horizontal { if d.x < 0.0 { 1 } else { -1 } } else if d.y < 0.0 { 1 } else { -1 };
+                let tilt = ((o.y - view.center().y) / h) * 0.45;
+                start_flip(r, dir, true, tilt, horizontal, now, &painter, view);
+            }
+            if let Some(f) = r.flip.as_mut().filter(|f| f.drag) {
+                let amt = if f.horizontal { -d.x / (w * 0.85) } else { -d.y / (h * 0.55) };
+                f.turn = if f.dir > 0 { amt.clamp(0.0, 1.0) } else { (1.0 + amt).clamp(0.0, 1.0) };
+            }
+        }
+    }
+    if hit.drag_stopped() {
+        if let Some(f) = r.flip.as_mut().filter(|f| f.drag) {
+            f.drag = false;
+            let v = ctx.input(|i| i.pointer.velocity());
+            let v_axis = if f.horizontal { v.x } else { v.y };
+            // positive = moving the way this flip goes
+            let along = -v_axis * f.dir as f32;
+            let progress = if f.dir > 0 { f.turn } else { 1.0 - f.turn };
+            let complete = (progress > 0.33 || along > 450.0) && along > -450.0;
+            let target = if complete == (f.dir > 0) { 1.0 } else { 0.0 };
+            f.anim = Some((f.turn, target, now));
+        }
+    }
+
+    // Animate and draw.
+    let Some(mut f) = r.flip else { return };
+    ctx.request_repaint();
+    if f.stage == 0 {
+        // This frame still shows the old page; it was just captured.
+        f.stage = 1;
+        r.flip = Some(f);
+        return;
+    }
+    let mut finished = false;
+    if let Some((a, b, t0)) = f.anim {
+        let dur = 0.46 * (b - a).abs().max(0.35);
+        let k = if util::reduced_motion() { 1.0 } else { ease_out_cubic(((now - t0) as f32 / dur).clamp(0.0, 1.0)) };
+        f.turn = a + (b - a) * k;
+        finished = k >= 1.0;
+    }
+    if f.dir < 0 && !f.back_captured {
+        if r.flip_stale {
+            // The earlier page is still being laid out: keep the old page on screen.
+            let slant = f.tilt.abs() * h * 0.5;
+            crate::curl::draw(&painter, view, 0, None, w + radius + slant, f.tilt, radius, paper);
+            r.flip = Some(f);
+            return;
+        }
+        // turning back: snapshot the earlier page (drawn live this frame)
+        crate::curl::capture(&painter, view, 1);
+        f.back_captured = true;
+        if let Some((_, b, _)) = f.anim {
+            f.anim = Some((f.turn, b, now)); // start the turn from here
+        }
+    }
+    let slant = f.tilt.abs() * h * 0.5;
+    let fold = (w + radius + slant) + (-radius - 4.0 - slant - (w + radius + slant)) * f.turn;
+    if f.dir > 0 {
+        crate::curl::draw(&painter, view, 0, None, fold, f.tilt, radius, paper);
+    } else {
+        crate::curl::draw(&painter, view, 1, Some(0), fold, f.tilt, radius, paper);
+    }
+    if f.stage == 2 {
+        r.flip = None;
+        return;
+    }
+    if finished {
+        let completed = (f.dir > 0 && f.turn >= 1.0) || (f.dir < 0 && f.turn <= 0.0);
+        if completed {
+            r.flip = None;
+            return;
+        }
+        // Cancelled: go back to the original page under the cover of one more frame.
+        if r.paged() {
+            r.flip_page = f.from.1;
+            r.current_page = f.from.1;
+        } else {
+            r.chapter = f.from.0;
+            r.flip_chapter = f.from.0;
+            r.flip_page = f.from.1;
+            r.flip_want_last = false;
+        }
+        f.stage = 2;
+    }
+    r.flip = Some(f);
+}
+
 // ───────────────────────────── Phone page view (PDF / comics) ─────────────────────────────
 
 const PZ_MAX: f32 = 5.0;
@@ -1393,6 +1712,7 @@ fn anchor_zoom(pan: egui::Vec2, focal: egui::Vec2, z0: f32, z1: f32, fit_w: f32,
 fn pages_view_mobile(app: &mut App, ui: &mut Ui) {
     let pal = app.pal;
     let now = app.now;
+    let flip_mode = app.lib.settings.page_flip;
     let invert = pal.dark > 0.5 && app.lib.settings.invert_pages_dark && app.reader.as_ref().map(|r| r.format == Format::Pdf).unwrap_or(false);
     let ctx = ui.ctx().clone();
     let Some(r) = app.reader.as_mut() else { return };
@@ -1444,6 +1764,73 @@ fn pages_view_mobile(app: &mut App, ui: &mut Ui) {
             r.pan -= mt.translation_delta;
             r.set_pan = true;
         }
+    }
+
+    // ── flip mode: one page per screen (pinch in to pan around a page) ──
+    if flip_mode && r.pz <= 1.001 && r.pz_anim.is_none() {
+        let safe_bottom = crate::platform::safe_area(&ctx).bottom as f32;
+        r.stable_h = r.stable_h.max(view.height());
+        let area = Rect::from_min_max(
+            pos2(view.left() + 8.0, view.top() + r.safe_top + 10.0),
+            pos2(view.right() - 8.0, view.top() + r.stable_h - safe_bottom - 14.0),
+        );
+        let pw = area.width().min(area.height() / aspect);
+        let rect = Rect::from_center_size(area.center(), vec2(pw, pw * aspect));
+        if r.flip.is_none() && r.page_jump.is_some() {
+            if let Some((p, _)) = r.page_jump.take() {
+                r.flip_page = p;
+            }
+        }
+        let i = r.flip_page.min(count.saturating_sub(1));
+        r.flip_page = i;
+        r.current_page = i;
+        let bucket = ((((pw * ctx.pixels_per_point()) / 256.0).ceil() * 256.0) as u32).clamp(512, 2816);
+        let paper = if invert { Color32::from_gray(12) } else { Color32::WHITE };
+        ui.painter().rect_filled(view, 0.0, pal.bg);
+        widgets::shadow(ui, &pal, rect, 0.3, 2);
+        ui.painter().rect_filled(rect, CornerRadius::same(2), if r.format == Format::Pdf { paper } else { pal.surface });
+        let mut wanted = vec![];
+        match r.pages.get(&i) {
+            Some(pt) => {
+                let sz = pt.tex.size_vec2();
+                let fit = (rect.width() / sz.x).min(rect.height() / sz.y);
+                let ir = Rect::from_center_size(rect.center(), sz * fit);
+                ui.painter().image(pt.tex.id(), ir, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                if pt.width != bucket {
+                    wanted.push(i);
+                }
+            }
+            None => {
+                widgets::spinner(ui, rect.center(), 10.0, pal.faint);
+                wanted.push(i);
+            }
+        }
+        for j in [i + 1, i.saturating_sub(1), i + 2] {
+            if j < count && !r.pages.contains_key(&j) {
+                wanted.push(j);
+            }
+        }
+        r.progress = if count <= 1 { 1.0 } else { (i as f32 / (count - 1) as f32).clamp(0.0, 1.0) };
+        r.chapter = i;
+        r.offset = 100.0; // not at the "top": toolbars stay tucked away
+        if i != r.last_page_seen {
+            r.last_page_seen = i;
+            app.dirty = true;
+        }
+        for p in wanted {
+            if r.page_req.insert((p, bucket)) {
+                app.pages.request(PageReq { book_id: r.book_id.clone(), path: r.path.clone(), format: r.format, page: p, width: bucket, invert });
+            }
+        }
+        r.pages.retain(|&k, _| (k as i64 - i as i64).abs() <= 4);
+        r.pan = egui::Vec2::ZERO;
+        let back = if r.format == Format::Pdf { paper } else { pal.surface };
+        flip_layer(app, ui, view, back);
+        return;
+    }
+    if flip_mode && r.flip_page != r.current_page && r.pz > 1.001 && now - r.last_zoom_at < 0.05 && r.page_jump.is_none() {
+        // just pinched in from a single page: show that page in the pan view
+        r.page_jump = Some((r.flip_page, false));
     }
 
     // ── layout ──
@@ -1572,6 +1959,7 @@ fn pages_view_mobile(app: &mut App, ui: &mut Ui) {
     r.content_h = out.content_size.y;
     r.progress = if count <= 1 { 1.0 } else { (r.current_page as f32 / (count - 1) as f32).clamp(0.0, 1.0) };
     r.chapter = r.current_page;
+    r.flip_page = r.current_page;
     if r.current_page != r.last_page_seen {
         r.last_page_seen = r.current_page;
         r.pill_at = now;
@@ -1868,8 +2256,9 @@ fn chrome_mobile(app: &mut App, ctx: &egui::Context) {
     let screen = ctx.screen_rect();
     let safe = crate::platform::safe_area(ctx);
     let bookmarked = is_bookmarked(app);
+    let flip_mode = app.lib.settings.page_flip;
     let Some(r) = app.reader.as_ref() else { return };
-    let visible = r.chrome_on || r.drawer.is_some() || r.typo_open || r.action.is_some() || now - r.opened < 2.5 || r.offset < 20.0;
+    let visible = r.chrome_on || r.drawer.is_some() || r.typo_open || r.action.is_some() || now - r.opened < 2.5 || (r.offset < 20.0 && !flip_mode);
     let t = smooth(ctx, Id::new("chrome"), if visible { 1.0 } else { 0.0 }, 0.3);
     if now - r.opened < 2.6 {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -2411,6 +2800,15 @@ fn typography(app: &mut App, ctx: &egui::Context) {
                 changed = true;
             }
             ui.add_space(10.0);
+            if mobile {
+                ui.label(RichText::new("Page turning").size(12.5).color(pal.dim));
+                let mut m = if s.page_flip { 1 } else { 0 };
+                if widgets::segmented(ui, &pal, Id::new("typo-flip"), &mut m, &["Scroll", "Flip"], inner_w) {
+                    s.page_flip = m == 1;
+                    changed = true;
+                }
+                ui.add_space(10.0);
+            }
             if paged {
                 ui.label(RichText::new("Zoom").size(12.5).color(pal.dim));
                 ui.horizontal(|ui| {

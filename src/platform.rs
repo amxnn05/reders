@@ -186,6 +186,7 @@ pub mod android {
     const CMD_SHOW_STATUS: u8 = 2;
     const CMD_LIGHT_BARS: u8 = 3;
     const CMD_DARK_BARS: u8 = 4;
+    const CMD_SETUP: u8 = 5;
     static UI_PIPE: OnceLock<i32> = OnceLock::new();
 
     pub fn init(app: AndroidApp) {
@@ -217,6 +218,7 @@ pub mod android {
             }
         }
         let _ = APP.set(app);
+        post(CMD_SETUP);
     }
 
     fn post(cmd: u8) {
@@ -232,6 +234,19 @@ pub mod android {
         let sdk = sdk_int();
         let _ = with_env(|env, act| {
             let window = env.call_method(act, "getWindow", "()Landroid/view/Window;", &[])?.l()?;
+            if cmd == CMD_SETUP {
+                // NativeActivity asks for a 16-bit window; use full colour (no banding).
+                env.call_method(&window, "setFormat", "(I)V", &[JValue::Int(1)])?; // PixelFormat.RGBA_8888
+                if sdk >= 30 {
+                    // Always draw edge to edge, so hiding the status bar never resizes
+                    // the window (which would stretch frames / reflow the page).
+                    env.call_method(&window, "setDecorFitsSystemWindows", "(Z)V", &[JValue::Bool(0)])?;
+                    env.call_method(&window, "setStatusBarColor", "(I)V", &[JValue::Int(0)])?;
+                    env.call_method(&window, "setNavigationBarColor", "(I)V", &[JValue::Int(0)])?;
+                    env.call_method(&window, "setNavigationBarContrastEnforced", "(Z)V", &[JValue::Bool(0)])?;
+                }
+                return Ok(());
+            }
             if sdk >= 30 {
                 let ctl = env.call_method(&window, "getInsetsController", "()Landroid/view/WindowInsetsController;", &[])?.l()?;
                 if ctl.is_null() {
@@ -299,28 +314,59 @@ pub mod android {
     }
 
     fn sdk_int() -> i32 {
-        with_env(|env, _| env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()).unwrap_or(26)
+        static SDK: OnceLock<i32> = OnceLock::new();
+        *SDK.get_or_init(|| with_env(|env, _| env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()).unwrap_or(26))
     }
 
-    /// Insets from the content rect. Deliberately avoids `native_window()`: while
-    /// Android swaps the window surface, the activity glue holds that lock and
-    /// waits on this thread, so touching it every frame can deadlock.
+    static INSETS: Mutex<Option<([i32; 4], std::time::Instant)>> = Mutex::new(None);
+
+    /// System bar + cutout insets in pixels (left, top, right, bottom), ignoring
+    /// whether the bars are currently shown, so the layout never jumps.
+    fn stable_insets() -> Option<[i32; 4]> {
+        {
+            let g = INSETS.lock().unwrap();
+            if let Some((v, at)) = *g {
+                if at.elapsed().as_secs_f32() < 0.5 {
+                    return Some(v);
+                }
+            }
+        }
+        let v = with_env(|env, act| {
+            let window = env.call_method(act, "getWindow", "()Landroid/view/Window;", &[])?.l()?;
+            let decor = env.call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?.l()?;
+            let wi = env.call_method(&decor, "getRootWindowInsets", "()Landroid/view/WindowInsets;", &[])?.l()?;
+            if wi.is_null() {
+                return Ok(None);
+            }
+            let t = |env: &mut jni::JNIEnv, name: &str| env.call_static_method("android/view/WindowInsets$Type", name, "()I", &[]).and_then(|v| v.i());
+            let mask = t(env, "statusBars")? | t(env, "navigationBars")? | t(env, "displayCutout")?;
+            let ins = env.call_method(&wi, "getInsetsIgnoringVisibility", "(I)Landroid/graphics/Insets;", &[JValue::Int(mask)])?.l()?;
+            let f = |env: &mut jni::JNIEnv, n: &str| env.get_field(&ins, n, "I").and_then(|v| v.i());
+            Ok(Some([f(env, "left")?, f(env, "top")?, f(env, "right")?, f(env, "bottom")?]))
+        })
+        .flatten()?;
+        *INSETS.lock().unwrap() = Some((v, std::time::Instant::now()));
+        Some(v)
+    }
+
+    /// Safe-area insets in points. API 30+: stable system-bar insets (the window
+    /// is edge to edge). Older: from the content rect.
     pub fn safe_area(ctx: &egui::Context) -> egui::Margin {
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let px = |v: i32| ((v.max(0) as f32) / ppp).round().min(120.0) as i8;
+        if sdk_int() >= 30 {
+            if let Some([l, t, r, b]) = stable_insets() {
+                return egui::Margin { left: px(l), right: px(r), top: px(t), bottom: px(b) };
+            }
+        }
         let Some(app) = APP.get() else { return egui::Margin::ZERO };
         let r = app.content_rect();
         if r.right <= r.left || r.bottom <= r.top {
             return egui::Margin::ZERO;
         }
-        let ppp = ctx.pixels_per_point().max(0.5);
         let screen = ctx.screen_rect();
         let (w, h) = ((screen.width() * ppp).round() as i32, (screen.height() * ppp).round() as i32);
-        let px = |v: i32| ((v.max(0) as f32) / ppp).round().min(120.0) as i8;
-        egui::Margin {
-            left: px(r.left),
-            right: px(w - r.right),
-            top: px(r.top),
-            bottom: px(h - r.bottom),
-        }
+        egui::Margin { left: px(r.left), right: px(w - r.right), top: px(r.top), bottom: px(h - r.bottom) }
     }
 
     pub fn has_storage_access() -> bool {

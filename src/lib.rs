@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod covers;
+pub mod curl;
 pub mod fonts;
 pub mod glass;
 pub mod formats;

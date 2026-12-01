@@ -313,6 +313,13 @@ fn show_mobile(app: &mut App, ui: &mut Ui) {
                 ui.set_width(full - 28.0);
                 ui.label(job);
             });
+            ui.label(RichText::new("Page turning").size(14.0).color(pal.text));
+            let mut m = if s.page_flip { 1 } else { 0 };
+            if widgets::segmented(ui, &pal, Id::new("m-set-flip"), &mut m, &["Scroll", "Flip pages"], full) {
+                s.page_flip = m == 1;
+                changed = true;
+            }
+            ui.label(RichText::new(if s.page_flip { "Swipe or tap the edges to turn a page." } else { "Scroll through each chapter." }).size(12.0).color(pal.dim));
             ui.label(RichText::new("Typeface").size(14.0).color(pal.text));
             let mut i = if s.reader_font == ReaderFont::Serif { 0 } else { 1 };
             let labels = [format!("Serif · {}", util::truncate(&fonts.serif, 14)), format!("Sans · {}", util::truncate(&fonts.sans, 14))];
